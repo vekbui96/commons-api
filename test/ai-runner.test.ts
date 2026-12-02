@@ -181,7 +181,7 @@ describe.skipIf(!available)("runner/lib.ps1 job types", () => {
     const out = ps(`
       $s = @{ day = 'd'; runs = 3; groups = @{ 'hub.score' = 2; resume = 1 }; costUsd = 11.0 }
       $low = @{ day = 'd'; runs = 0; groups = @{}; costUsd = 10.4 }
-      $v1 = Join-Path $env:TEMP ('daily-' + [guid]::NewGuid().ToString('N') + '.json')
+      $v1 = Join-Path ([IO.Path]::GetTempPath()) ('daily-' + [guid]::NewGuid().ToString('N') + '.json')
       [IO.File]::WriteAllText($v1, '{"day":"2026-12-02","runs":4}')
       $m = Read-DailyState $v1 '2026-12-02'; Remove-Item $v1
       @{ cap = Test-DailyCaps $s 'hub.score' 2 'background' 15 0.7

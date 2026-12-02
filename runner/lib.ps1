@@ -157,7 +157,7 @@ function Test-TypeDefinition {
         if ($fn -notmatch $script:FieldNamePattern) { & $fail "input field name '$fn' is invalid"; continue }
         if ($seen.ContainsKey($fn)) { & $fail "input field '$fn' is listed twice" }
         $seen[$fn] = $true
-        if ((Test-HasProp $f 'maxChars') -and ($f.maxChars -isnot [int] -or $f.maxChars -lt 1 -or $f.maxChars -gt 400000)) { & $fail "input field '$fn' maxChars must be 1-400000" }
+        if ((Test-HasProp $f 'maxChars') -and (($f.maxChars -isnot [int] -and $f.maxChars -isnot [long]) -or $f.maxChars -lt 1 -or $f.maxChars -gt 400000)) { & $fail "input field '$fn' maxChars must be 1-400000" }
     }
     foreach ($k in @($t.requiredKeys) + @($t.nonEmptyKeys)) { if ($null -ne $k -and "$k" -notmatch $script:FieldNamePattern) { & $fail "output key '$k' is invalid" } }
     if ((Test-HasProp $t 'inputCheck') -and "$($t.inputCheck)" -ne 'resume') { & $fail "inputCheck must be 'resume' or absent" }
