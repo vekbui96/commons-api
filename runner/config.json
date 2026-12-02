@@ -1,5 +1,5 @@
 {
-  "_readme": "Ve's file: the resume-tailor runner's limits. Installed to D:\\services\\resume-ai\\bin\\config.json; commons-api reads dailyCap and models from the installed copy. Edit here and reinstall with install-runner.ps1 -BinOnly.",
+  "_readme": "Ve's file: the AI runner's limits. Installed to D:\\services\\resume-ai\\bin\\config.json; commons-api reads dailyCap and models from the installed copy. dailyCap, timeoutMinutes, maxTurns, maxBudgetUsd, effort and models are the resume types' limits (a type's own type.json overrides them for that type). globalDailyUsd is the notional daily ceiling over every type; background types stop at backgroundShare of it. Edit here and reinstall with install-runner.ps1 -BinOnly.",
   "dailyCap": 10,
   "timeoutMinutes": 3,
   "maxTurns": 3,
@@ -7,5 +7,7 @@
   "effort": "medium",
   "graceSeconds": 20,
   "models": { "normal": "claude-opus-5-5", "fallback": "claude-sonnet-5-5" },
-  "budgetFile": "D:\\hub\\state\\plan-budget.json"
+  "budgetFile": "D:\\hub\\state\\plan-budget.json",
+  "globalDailyUsd": 15,
+  "backgroundShare": 0.7
 }

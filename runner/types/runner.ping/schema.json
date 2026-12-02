@@ -1,0 +1,6 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reply"],
+  "properties": { "reply": { "type": "string", "maxLength": 100 } }
+}

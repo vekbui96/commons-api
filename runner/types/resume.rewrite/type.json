@@ -1,0 +1,29 @@
+{
+  "_readme": "Resume tailor, rewrite step (v1 run files with phase 'rewrite' map here). Limits, cap and models come from bin\\config.json, which commons-api also reads; only what differs per type is set here.",
+  "callers": ["commons"],
+  "priority": "high",
+  "lane": "interactive",
+  "models": { "normal": "@normal", "no-opus": "@fallback", "unknown": "@fallback", "hold": null },
+  "capGroup": "resume",
+  "tools": [],
+  "sensitivity": "private",
+  "inputCheck": "resume",
+  "header": "resume",
+  "input": [
+    { "name": "company" },
+    { "name": "title" },
+    { "name": "posting", "required": true },
+    { "name": "resume", "required": true },
+    { "name": "keywords" },
+    { "name": "coverage" },
+    { "name": "draft", "required": true },
+    { "name": "gapQuestions" },
+    { "name": "answers" },
+    { "name": "skipped" },
+    { "name": "facts" },
+    { "name": "previous" },
+    { "name": "feedback" }
+  ],
+  "requiredKeys": ["sections"],
+  "nonEmptyKeys": ["sections"]
+}

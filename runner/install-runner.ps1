@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-  Installs, updates, self-tests or removes the resume-tailor AI runner on server-pc.
-  Run from an ELEVATED Windows PowerShell, as Ve (the task runs as the user who installs it
-  unless -User says otherwise). Never run by an agent.
+  Installs, updates, self-tests or removes the AI runner on server-pc (resume-tailor today; hub types
+  are installed too but stay unused until the hub's `via: runner` switch). Run from an ELEVATED
+  Windows PowerShell, as Ve (the tasks run as the user who installs them unless -User says
+  otherwise). Never run by an agent.
 
     powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -SelfTest
@@ -15,16 +16,23 @@
   no Authenticated Users, no Administrators entry; Administrators is the owner, so an elevated
   shell can still re-ACL or remove it). bin\ is read-only for SYSTEM, Ve and the service account
   and writable only by Administrators (elevated), so nothing running as Ve unelevated can change
-  the prompts, flags or limits. Copies runner\ into bin\, and registers the task \Commons\resume-ai-runner:
-  NO trigger (commons-api, as LocalSystem, starts it with schtasks /run), runs as -User with
-  -LogonType S4U (default, no stored password) or Password (prompts), RunLevel Limited,
-  MultipleInstances IgnoreNew, 30 min limit. The runner starts claude under a reduced token itself.
+  the prompts, schemas, types, flags or limits. Copies the runner and every job type into bin\
+  (bin\types\<type>\ from this repo's runner\types and from each extra -TypeSources folder, all
+  validated first: a type asking for Bash, PowerShell, file, agent or MCP tools stops the install).
+  The previous bin\ is kept as bin.prev\ (same ACL).
 
-  -SelfTest: one canned, fake-data analyse run through the task. Checks the outcome is ok
-  (so no tools but StructuredOutput, no MCP, apiKeySource none), the claude token was reduced,
-  and the work dir is gone. Counts one run toward the runner's daily cap.
-  -BinOnly: re-copy bin\ (scripts, prompts, schemas, config) and nothing else.
-  -Remove: unregister the task and delete <Root> (transient files only; jobs live in commons.db).
+  Registers two on-demand tasks, both with NO trigger, as -User with -LogonType S4U (default, no
+  stored password) or Password (prompts), RunLevel Limited, MultipleInstances IgnoreNew:
+    \Commons\resume-ai-runner   -Lane interactive, 30 min limit (commons-api starts it as LocalSystem)
+    \AI\runner-background        -Lane background, 2 h limit (the hub starts it as Ve; Ve gets run access)
+  The runner starts claude under a reduced token itself.
+
+  -SelfTest [-Lane interactive|background|both]: one canned, fake-data run per lane through the real
+  task (interactive: resume.analyse; background: runner.ping on Haiku). Checks the outcome is ok
+  (so the tools, MCP and apiKeySource checks passed), the claude token was reduced and the work dir
+  is gone. Each counts one run toward its type's daily cap.
+  -BinOnly: re-copy bin\ (scripts, config, types) and nothing else.
+  -Remove: unregister both tasks and delete <Root> (transient files only; jobs live in commons.db).
 #>
 param(
     [string]$Root = 'D:\services\resume-ai',
@@ -32,25 +40,35 @@ param(
     [string]$User = "$env:COMPUTERNAME\$env:USERNAME",
     [ValidateSet('S4U', 'Password')][string]$LogonType = 'S4U',
     [switch]$SelfTest,
+    [ValidateSet('interactive', 'background', 'both')][string]$Lane = 'both',
     [switch]$BinOnly,
     [switch]$Remove,
+    # Extra job-type folders (other callers' repos). Types from these may only serve the hub caller.
+    [string[]]$TypeSources = @('D:\hub\ai-types'),
     # commons-api's account (it writes queue\, reads out\ and bin\config.json). LocalSystem today;
     # pass e.g. 'NT SERVICE\commons-api' once the service moves off LocalSystem (plan R8).
     [string]$ServiceAccount = 'SYSTEM'
 )
 $ErrorActionPreference = 'Stop'
 $Here = $PSScriptRoot
-$TaskPath = '\Commons\'
-$TaskName = 'resume-ai-runner'
+$Tasks = @{
+    interactive = @{ Path = '\Commons\'; Name = 'resume-ai-runner'; LimitMinutes = 30; MaxMinutes = 25
+        Description = 'AI runner, interactive lane (resume tailor; commons-api starts it, no trigger). One claude -p per queued run on the owner''s Claude login, reduced token. See D:\projects\commons-api\runner\README.md' }
+    background  = @{ Path = '\AI\'; Name = 'runner-background'; LimitMinutes = 120; MaxMinutes = 60
+        Description = 'AI runner, background lane (hub jobs; the hub starts it, no trigger). One claude -p per queued run on the owner''s Claude login, reduced token. See D:\projects\commons-api\runner\README.md' }
+}
 $Bin = Join-Path $Root 'bin'
+$BinPrev = Join-Path $Root 'bin.prev'
+. (Join-Path $Here 'lib.ps1')
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) { throw 'Run this from an elevated PowerShell.' }
 
+function Get-Task { param($t) Get-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue }
+
 if ($Remove) {
-    if (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
-        Write-Host "unregistered $TaskPath$TaskName"
+    foreach ($t in $Tasks.Values) {
+        if (Get-Task $t) { Unregister-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -Confirm:$false; Write-Host "unregistered $($t.Path)$($t.Name)" }
     }
     if (Test-Path -LiteralPath $Root) {
         & icacls.exe $Root /grant '*S-1-5-32-544:(OI)(CI)F' /T /C /Q | Out-Null   # owner (Administrators) re-grants itself first
@@ -60,23 +78,140 @@ if ($Remove) {
     return
 }
 
-function Copy-Bin {
-    New-Item -ItemType Directory -Path $Bin -Force | Out-Null
-    foreach ($f in 'run-job.ps1', 'lib.ps1', 'LowRights.cs', 'config.json') { Copy-Item -LiteralPath (Join-Path $Here $f) -Destination $Bin -Force }
-    foreach ($d in 'prompts', 'schemas') {
-        New-Item -ItemType Directory -Path (Join-Path $Bin $d) -Force | Out-Null
-        Copy-Item -Path (Join-Path $Here "$d\*") -Destination (Join-Path $Bin $d) -Force
-    }
-    $null = [IO.File]::ReadAllText((Join-Path $Bin 'config.json')) | ConvertFrom-Json
-    Write-Host "copied runner files to $Bin"
+$sid = (New-Object Security.Principal.NTAccount($User)).Translate([Security.Principal.SecurityIdentifier]).Value
+$svcSid = (New-Object Security.Principal.NTAccount($ServiceAccount)).Translate([Security.Principal.SecurityIdentifier]).Value
+$rootGrants = @('*S-1-5-18:(OI)(CI)F', "*${sid}:(OI)(CI)M")
+$binGrants = @('*S-1-5-18:(OI)(CI)RX', '*S-1-5-32-544:(OI)(CI)F', "*${sid}:(OI)(CI)RX")
+if ($svcSid -ne 'S-1-5-18') { $rootGrants += "*${svcSid}:(OI)(CI)M"; $binGrants += "*${svcSid}:(OI)(CI)RX" }
+
+function Set-BinAcl {
+    param([string]$Path)
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    & icacls.exe $Path /inheritance:r /grant:r @binGrants /C /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path" }
 }
 
-function Invoke-SelfTest {
-    if (-not (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)) { throw 'The task is not registered; install first.' }
-    . (Join-Path $Bin 'lib.ps1')
+# Every type folder to install, validated. Returns @{ <name> = <dir> }; throws on any problem.
+function Get-TypeFolders {
+    $found = @{}; $problems = @()
+    $sources = @(@{ Dir = (Join-Path $Here 'types'); Callers = @($script:Callers.Keys) }) +
+        @($TypeSources | Where-Object { $_ } | ForEach-Object { @{ Dir = $_; Callers = @('hub') } })
+    foreach ($s in $sources) {
+        if (-not (Test-Path -LiteralPath $s.Dir -PathType Container)) { Write-Warning "no job types at $($s.Dir) (skipped)"; continue }
+        foreach ($d in (Get-ChildItem -LiteralPath $s.Dir -Directory | Sort-Object Name)) {
+            $r = Test-TypeDefinition $d.FullName
+            if (-not $r.Ok) { $problems += @($r.Problems | ForEach-Object { "$($d.Name): $_" }); continue }
+            foreach ($c in @($r.Type.callers)) { if ($s.Callers -notcontains "$c") { $problems += "$($d.Name): a type from $($s.Dir) may not serve caller '$c'" } }
+            if ($found.ContainsKey($d.Name)) { $problems += "$($d.Name): defined twice ($($found[$d.Name]) and $($d.FullName))" }
+            $found[$d.Name] = $d.FullName
+        }
+    }
+    if ($problems.Count) { throw ("job types refused:`n  " + ($problems -join "`n  ")) }
+    if (-not $found.ContainsKey('resume.analyse') -or -not $found.ContainsKey('resume.rewrite')) { throw 'the resume types are missing' }
+    return $found
+}
+
+function Copy-Bin {
+    $types = Get-TypeFolders
+    $null = [IO.File]::ReadAllText((Join-Path $Here 'config.json')) | ConvertFrom-Json
+    # Keep the current bin\ as bin.prev\ (elevated-only, like bin\).
+    if (Test-Path -LiteralPath (Join-Path $Bin 'run-job.ps1')) {
+        if (Test-Path -LiteralPath $BinPrev) { Remove-Item -LiteralPath $BinPrev -Recurse -Force }
+        Set-BinAcl $BinPrev
+        Copy-Item -Path (Join-Path $Bin '*') -Destination $BinPrev -Recurse -Force
+    }
+    Set-BinAcl $Bin
+    $want = @('run-job.ps1', 'lib.ps1', 'LowRights.cs', 'config.json', 'types')
+    foreach ($f in $want[0..3]) { Copy-Item -LiteralPath (Join-Path $Here $f) -Destination $Bin -Force }
+    $tDir = Join-Path $Bin 'types'
+    New-Item -ItemType Directory -Path $tDir -Force | Out-Null
+    foreach ($n in $types.Keys) {
+        $dst = Join-Path $tDir $n
+        New-Item -ItemType Directory -Path $dst -Force | Out-Null
+        foreach ($f in 'type.json', 'prompt.md', 'schema.json') { Copy-Item -LiteralPath (Join-Path $types[$n] $f) -Destination $dst -Force }
+        Get-ChildItem -LiteralPath $dst | Where-Object { @('type.json', 'prompt.md', 'schema.json') -notcontains $_.Name } | Remove-Item -Recurse -Force
+    }
+    # Drop what is no longer shipped (v1's prompts\ and schemas\, removed types).
+    Get-ChildItem -LiteralPath $tDir -Directory | Where-Object { -not $types.ContainsKey($_.Name) } | Remove-Item -Recurse -Force
+    Get-ChildItem -LiteralPath $Bin | Where-Object { $want -notcontains $_.Name } | Remove-Item -Recurse -Force
+    $check = Get-AiTypes $tDir
+    if ($check.Problems.Count -or $check.Types.Count -ne $types.Count) { throw "installed types do not validate: $($check.Problems -join '; ')" }
+    Write-Host "copied the runner and $($types.Count) job type(s) to $Bin ($((@($types.Keys) | Sort-Object) -join ', '))"
+}
+
+# Ve (unelevated, from the hub) must be able to start the background task: read + execute on it.
+function Grant-TaskRun {
+    param($t)
+    $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
+    $task = $svc.GetFolder($t.Path.TrimEnd('\')).GetTask($t.Name)
+    $sd = $task.GetSecurityDescriptor(4)   # DACL only
+    if ($sd -notmatch [regex]::Escape(";;;$sid)")) {
+        $task.SetSecurityDescriptor($sd + "(A;;GRGX;;;$sid)", 0)
+        Write-Host "granted $User run access on $($t.Path)$($t.Name)"
+    }
+    if ($task.GetSecurityDescriptor(4) -notmatch [regex]::Escape(";;;$sid)")) { throw "could not grant $User run access on $($t.Path)$($t.Name)" }
+}
+
+function Register-LaneTask {
+    param([string]$LaneName)
+    $t = $Tasks[$LaneName]
+    $argument = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Bin\run-job.ps1`" -Root `"$Root`" -Lane $LaneName -MaxMinutes $($t.MaxMinutes)"
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument -WorkingDirectory $Bin
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes $t.LimitMinutes) `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType $LogonType -RunLevel Limited
+    $task = New-ScheduledTask -Action $action -Settings $settings -Principal $principal -Description $t.Description
+    if ($LogonType -eq 'Password') {
+        if (-not $script:pw) {
+            $sec = Read-Host -AsSecureString "Password for $User (stored by Task Scheduler)"
+            $script:pw = (New-Object System.Net.NetworkCredential('', $sec)).Password
+        }
+        Register-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -InputObject $task -User $User -Password $script:pw -Force | Out-Null
+    } else {
+        Register-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -InputObject $task -Force | Out-Null
+    }
+    if ($LaneName -eq 'background') { Grant-TaskRun $t }
+    Write-Host "registered $($t.Path)$($t.Name) (lane $LaneName, no trigger, $LogonType as $User, IgnoreNew, $($t.LimitMinutes) min)"
+}
+
+function Wait-Result {
+    param([string]$Out, [string]$QueueFile, [int]$Minutes = 5)
+    $until = (Get-Date).AddMinutes($Minutes)
+    while (-not (Test-Path -LiteralPath $Out) -and (Get-Date) -lt $until) { Start-Sleep -Seconds 2 }
+    if (-not (Test-Path -LiteralPath $Out)) {
+        Remove-Item -LiteralPath $QueueFile -Force -ErrorAction SilentlyContinue
+        throw "no result within $Minutes minutes; see $Root\logs\runner.log and the task's last result (Get-ScheduledTaskInfo)"
+    }
+    $r = [IO.File]::ReadAllText($Out) | ConvertFrom-Json
+    Remove-Item -LiteralPath $Out -Force
+    return $r
+}
+
+function Show-Checks {
+    param($r, $checks, [string]$LaneName)
+    Write-Host "[$LaneName] outcome=$($r.outcome) type=$($r.type) model=$($r.model) budget=$($r.budget) turns=$($r.turns) ms=$($r.durationMs)"
+    Write-Host "[$LaneName] token: $($r.tokenState)"
+    $bad = 0
+    foreach ($k in $checks.Keys) { $ok = $checks[$k]; if (-not $ok) { $bad++ }; Write-Host ("  [{0}] {1}" -f $(if ($ok) { 'ok' } else { 'FAIL' }), $k) }
+    if ($bad) {
+        if ($r.outcome -eq 'claude_not_logged_in') { Write-Host "Claude Code is not logged in for $User. Run 'claude' as that user, /login with the Max account, and try again." }
+        if ($r.outcome -eq 'budget_hold') { Write-Host 'The plan budget says hold; try again when it clears.' }
+        if ($LogonType -eq 'S4U') { Write-Host 'If the login exists but the task cannot read it, reinstall with -LogonType Password.' }
+        throw "self-test failed on the $LaneName lane ($bad check(s))"
+    }
+    Write-Host "[$LaneName] self-test passed"
+}
+
+function New-SelfTestId {
     $chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
     $rnd = New-Object Random
-    $sfx = -join (1..10 | ForEach-Object { $chars[$rnd.Next($chars.Length)] })
+    return (-join (1..10 | ForEach-Object { $chars[$rnd.Next($chars.Length)] }))
+}
+
+function Invoke-SelfTestInteractive {
+    $t = $Tasks.interactive
+    if (-not (Get-Task $t)) { throw "$($t.Path)$($t.Name) is not registered; install first." }
+    $sfx = New-SelfTestId
     $runId = "r_st$sfx"
     $job = [ordered]@{ version = 1; runId = $runId; jobId = "j_selftest$($sfx.Substring(0, 4))"; phase = 'analyse'; createdAt = (Get-Date).ToString('o')
         input = [ordered]@{ company = 'Example Widgets'; title = 'Backend Engineer'
@@ -87,77 +222,69 @@ function Invoke-SelfTest {
             gapQuestions = @(@{ id = 'q1'; topic = 'SQL'; prompt = 'Have you used SQL?' }); answers = @(); facts = @() } }
     $file = Join-Path $Root "queue\$runId.json"
     [IO.File]::WriteAllText("$file.tmp", ($job | ConvertTo-Json -Depth 20 -Compress)); Move-Item "$file.tmp" $file -Force
-    Write-Host "self-test run $runId queued; starting the task"
-    Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
-    $out = Join-Path $Root "out\$runId.json"
-    $until = (Get-Date).AddMinutes(5)
-    while (-not (Test-Path -LiteralPath $out) -and (Get-Date) -lt $until) { Start-Sleep -Seconds 2 }
-    if (-not (Test-Path -LiteralPath $out)) {
-        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-        throw "no result within 5 minutes; see $Root\logs\runner.log and the task's last result (Get-ScheduledTaskInfo)"
-    }
-    $r = [IO.File]::ReadAllText($out) | ConvertFrom-Json
-    Remove-Item -LiteralPath $out -Force
-    $checks = [ordered]@{
-        'outcome ok (tools, MCP and apiKeySource checked by the runner)' = ($r.outcome -eq 'ok')
-        'claude was started'                                             = ($r.started -eq $true)
-        'claude token reduced'                                           = (Test-TokenReduced "$($r.tokenState)")
-        'work dir removed'                                               = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
-        'analyse output has questions'                                   = ($null -ne $r.output -and $r.output.PSObject.Properties.Name -contains 'questions')
-    }
-    Write-Host "outcome=$($r.outcome) model=$($r.model) budget=$($r.budget) turns=$($r.turns) ms=$($r.durationMs)"
-    Write-Host "token: $($r.tokenState)"
-    $bad = 0
-    foreach ($k in $checks.Keys) { $ok = $checks[$k]; if (-not $ok) { $bad++ }; Write-Host ("  [{0}] {1}" -f $(if ($ok) { 'ok' } else { 'FAIL' }), $k) }
-    if ($bad) {
-        if ($r.outcome -eq 'claude_not_logged_in') { Write-Host "Claude Code is not logged in for $User. Run 'claude' as that user, /login with the Max account, and try again." }
-        if ($LogonType -eq 'S4U') { Write-Host 'If the login exists but the task cannot read it, reinstall with -LogonType Password.' }
-        throw "self-test failed ($bad check(s))"
-    }
-    Write-Host 'self-test passed'
+    Write-Host "[interactive] self-test run $runId queued; starting $($t.Path)$($t.Name)"
+    Start-ScheduledTask -TaskPath $t.Path -TaskName $t.Name
+    $r = Wait-Result -Out (Join-Path $Root "out\$runId.json") -QueueFile $file
+    Show-Checks $r ([ordered]@{
+            'outcome ok (tools, MCP and apiKeySource checked by the runner)' = ($r.outcome -eq 'ok')
+            'claude was started'                                             = ($r.started -eq $true)
+            'claude token reduced'                                           = (Test-TokenReduced "$($r.tokenState)")
+            'work dir removed'                                               = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
+            'type resume.analyse'                                            = ("$($r.type)" -eq 'resume.analyse')
+            'analyse output has questions'                                   = ($null -ne $r.output -and $r.output.PSObject.Properties.Name -contains 'questions')
+        }) 'interactive'
+}
+
+function Invoke-SelfTestBackground {
+    $t = $Tasks.background
+    if (-not (Get-Task $t)) { throw "$($t.Path)$($t.Name) is not registered; install first." }
+    $runId = "r_st$(New-SelfTestId)"
+    $job = [ordered]@{ version = 2; runId = $runId; type = 'runner.ping'; idempotencyKey = $runId; input = @{ word = 'ping' } }
+    $dir = Join-Path $Root 'queue\selftest'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $file = Join-Path $dir "$runId.json"
+    [IO.File]::WriteAllText("$file.tmp", ($job | ConvertTo-Json -Depth 5 -Compress)); Move-Item "$file.tmp" $file -Force
+    Write-Host "[background] self-test run $runId queued; starting $($t.Path)$($t.Name)"
+    Start-ScheduledTask -TaskPath $t.Path -TaskName $t.Name
+    $r = Wait-Result -Out (Join-Path $Root "out\selftest\$runId.json") -QueueFile $file
+    Show-Checks $r ([ordered]@{
+            'outcome ok (tools, MCP and apiKeySource checked by the runner)' = ($r.outcome -eq 'ok')
+            'claude was started'                                             = ($r.started -eq $true)
+            'claude token reduced'                                           = (Test-TokenReduced "$($r.tokenState)")
+            'work dir removed'                                               = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
+            'v2 result on the background lane'                               = ($r.version -eq 2 -and "$($r.lane)" -eq 'background' -and "$($r.type)" -eq 'runner.ping')
+            'ping answered'                                                  = ("$($r.output.reply)" -match '(?i)^\s*ping\s*$')
+        }) 'background'
 }
 
 if ($BinOnly) { Copy-Bin; return }
-if ($SelfTest) { Invoke-SelfTest; return }
+if ($SelfTest) {
+    if ($Lane -ne 'background') { Invoke-SelfTestInteractive }
+    if ($Lane -ne 'interactive') { Invoke-SelfTestBackground }
+    return
+}
 
 # ---- folders and ACLs ------------------------------------------------------------------------------
 New-Item -ItemType Directory -Path $Root -Force | Out-Null
 New-Item -ItemType Directory -Path $Bin -Force | Out-Null
-$sid = (New-Object Security.Principal.NTAccount($User)).Translate([Security.Principal.SecurityIdentifier]).Value
-$svcSid = (New-Object Security.Principal.NTAccount($ServiceAccount)).Translate([Security.Principal.SecurityIdentifier]).Value
-$rootGrants = @('*S-1-5-18:(OI)(CI)F', "*${sid}:(OI)(CI)M")
-$binGrants = @('*S-1-5-18:(OI)(CI)RX', '*S-1-5-32-544:(OI)(CI)F', "*${sid}:(OI)(CI)RX")
-if ($svcSid -ne 'S-1-5-18') { $rootGrants += "*${svcSid}:(OI)(CI)M"; $binGrants += "*${svcSid}:(OI)(CI)RX" }
 & icacls.exe $Root /setowner '*S-1-5-32-544' /C /Q | Out-Null
 & icacls.exe $Root /inheritance:r /grant:r @rootGrants /C /Q | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Root" }
-& icacls.exe $Bin /inheritance:r /grant:r @binGrants /C /Q | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Bin" }
+Set-BinAcl $Bin
 foreach ($p in @($Root, $Bin)) {
     $broad = (Get-Acl -LiteralPath $p).Access | Where-Object { @('BUILTIN\Users', 'NT AUTHORITY\Authenticated Users', 'Everyone') -contains "$($_.IdentityReference)" }
     if ($broad) { throw "$p is still readable by $($broad[0].IdentityReference)" }
 }
-foreach ($d in 'queue', 'out', 'work', 'state', 'logs') { New-Item -ItemType Directory -Path (Join-Path $Root $d) -Force | Out-Null }
+foreach ($d in 'queue', 'out', 'work', 'state', 'logs', 'queue\hub', 'queue\selftest', 'out\hub', 'out\selftest', 'state\ratelimit') {
+    New-Item -ItemType Directory -Path (Join-Path $Root $d) -Force | Out-Null
+}
 Copy-Bin
 Write-Host "ACL on ${Root}:"; & icacls.exe $Root
 Write-Host "ACL on ${Bin}:"; & icacls.exe $Bin
 
-# ---- the task ----------------------------------------------------------------------------------------
+# ---- the tasks ---------------------------------------------------------------------------------------
 $claude = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
 if (-not (Test-Path -LiteralPath $claude)) { Write-Warning "claude.exe not found at $claude (the runner looks there under $User's profile)" }
-$argument = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Bin\run-job.ps1`" -Root `"$Root`""
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument -WorkingDirectory $Bin
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$principal = New-ScheduledTaskPrincipal -UserId $User -LogonType $LogonType -RunLevel Limited
-$task = New-ScheduledTask -Action $action -Settings $settings -Principal $principal `
-    -Description 'Resume tailor AI runner (commons-api starts it; no trigger). Runs one tool-less claude -p per queued run on the owner''s Claude login. See D:\projects\commons-api\runner\README.md'
-if ($LogonType -eq 'Password') {
-    $sec = Read-Host -AsSecureString "Password for $User (stored by Task Scheduler)"
-    $pw = (New-Object System.Net.NetworkCredential('', $sec)).Password
-    Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -InputObject $task -User $User -Password $pw -Force | Out-Null
-} else {
-    Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -InputObject $task -Force | Out-Null
-}
-Write-Host "registered $TaskPath$TaskName (no trigger, $LogonType as $User, IgnoreNew, 30 min)"
+Register-LaneTask 'interactive'
+Register-LaneTask 'background'
 Write-Host "Next: powershell -NoProfile -ExecutionPolicy Bypass -File `"$Here\install-runner.ps1`" -SelfTest"

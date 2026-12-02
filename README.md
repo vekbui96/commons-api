@@ -31,7 +31,7 @@ commons-api/
 │  │  ├─ github.ts      shared: write one file to a GitHub repo (profiles, nfc-controls)
 │  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, profiles, nfc-controls, resume-tailor)
 ├─ eslint/              local lint rule: the wall between apps
-├─ runner/              resume-tailor AI runner (PowerShell, scheduled task as Ve; see runner/README.md)
+├─ runner/              generic AI runner, resume-tailor + hub job types (PowerShell, tasks as Ve; runner/README.md)
 ├─ scripts/             check-app.ps1 (one app), build.mjs (dist/), deploy.ps1, backup-db.mjs + install-backup-task.ps1, secure-data-acl.ps1
 ├─ test/                server tests, lint-rule tests, a fixture app
 ├─ vendor/node-kit/     @homelab/node-kit, vendored (never edit; scripts/sync-node-kit.mjs)

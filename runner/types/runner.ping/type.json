@@ -1,0 +1,23 @@
+{
+  "_readme": "The background lane's self-test (install-runner.ps1 -SelfTest). Fake data, Haiku, one tiny answer.",
+  "callers": ["selftest"],
+  "priority": "low",
+  "lane": "background",
+  "models": {
+    "normal": "claude-haiku-5-5",
+    "no-opus": "claude-haiku-5-5",
+    "unknown": "claude-haiku-5-5",
+    "hold": null
+  },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 2,
+  "maxBudgetUsd": 0.05,
+  "dailyCap": 6,
+  "capGroup": "runner.ping",
+  "tools": [],
+  "sensitivity": "public",
+  "input": [{ "name": "word", "maxChars": 100, "required": true }],
+  "requiredKeys": ["reply"],
+  "nonEmptyKeys": []
+}
