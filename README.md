@@ -28,9 +28,10 @@ commons-api/
 │  │  ├─ tailscale.ts   owner login + tailnet IPs from tailscale, tailscaled peer check
 │  │  └─ index.ts       the public interface apps import
 │  │  ├─ github.ts      shared: write one file to a GitHub repo (profiles, nfc-controls)
-│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, profiles, nfc-controls)
+│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, profiles, nfc-controls, resume-tailor)
 ├─ eslint/              local lint rule: the wall between apps
-├─ scripts/             check-app.ps1 (one app), build.mjs (dist/), deploy.ps1
+├─ runner/              resume-tailor AI runner (PowerShell, scheduled task as Ve; see runner/README.md)
+├─ scripts/             check-app.ps1 (one app), build.mjs (dist/), deploy.ps1, backup-db.mjs + install-backup-task.ps1, secure-data-acl.ps1
 ├─ test/                server tests, lint-rule tests, a fixture app
 └─ docs/                api-contract.md, nfc-controls-contract.md, templates/app-CLAUDE.md
 ```
@@ -98,22 +99,27 @@ PowerShell script (`scripts/check-app.ps1`), for this Windows box.
 
 ## Config (environment variables)
 
-| Variable                       | Default                                   | Notes                                                                                                                                                                                               |
-| ------------------------------ | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `COMMONS_PORT`                 | `8790`                                    | 8787/8788/8080/8200 are taken on server-pc                                                                                                                                                          |
-| `COMMONS_HOST`                 | `127.0.0.1`                               | loopback only; the identity headers are trusted only because of this                                                                                                                                |
-| `COMMONS_DB_PATH`              | `data/commons.db`                         | `data/` is gitignored; `identity.json` is cached next to it                                                                                                                                         |
-| `NODE_ENV`                     | unset                                     | `production`: no localhost origins, Host must be the 8445 name, owner read from tailscale, TCP peer must be tailscaled                                                                              |
-| `COMMONS_OWNER_LOGIN`          | from `tailscale status`                   | override the owner's tailnet login (never commit it)                                                                                                                                                |
-| `COMMONS_PUBLIC_HOST`          | the 8445 host in production               | the `Host` that identity routes require                                                                                                                                                             |
-| `COMMONS_ARCH_PATH`            | `D:\hub\state\architecture.json`          | `server-map`: the hub's architecture map, read-only                                                                                                                                                 |
-| `COMMONS_PROFILES_REPO`        | `vekbui96/commons-profiles`               | `profiles`: the repo `POST /publish` writes `profiles.json` to (branch `main`)                                                                                                                      |
-| `COMMONS_PROFILES_TOKEN`       | unset                                     | `profiles`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: publish answers `503`. Set with `npm run deploy -- -SetProfilesToken` (elevated); deploys keep it |
-| `COMMONS_NFC_SNAPSHOT_PATH`    | unset (no snapshot)                       | `nfc-controls`: where it writes the public-tag snapshot for the gateway. Deploy sets `D:\services\commons-public\snapshot\public-tags.json`                                                         |
-| `COMMONS_NFC_PUBLIC_DB`        | unset (no import)                         | `nfc-controls`: the gateway's `public.db`, opened read-only, rows treated as untrusted. Deploy sets `D:\services\commons-public\data\public.db`                                                     |
-| `COMMONS_NFC_PUBLIC_LINK_BASE` | `https://vekbui96.github.io/commons/#/t/` | `nfc-controls`: the start of every tag link                                                                                                                                                         |
-| `COMMONS_NFC_BACKUP_REPO`      | `vekbui96/commons-nfc-tags`               | `nfc-controls`: the public repo the encrypted backup `tags.json` goes to (branch `main`, served by Pages)                                                                                           |
-| `COMMONS_NFC_BACKUP_TOKEN`     | unset                                     | `nfc-controls`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: no backup copy. Set with `npm run deploy -- -SetSecret COMMONS_NFC_BACKUP_TOKEN` (elevated)   |
+| Variable                        | Default                                   | Notes                                                                                                                                                                                               |
+| ------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `COMMONS_PORT`                  | `8790`                                    | 8787/8788/8080/8200 are taken on server-pc                                                                                                                                                          |
+| `COMMONS_HOST`                  | `127.0.0.1`                               | loopback only; the identity headers are trusted only because of this                                                                                                                                |
+| `COMMONS_DB_PATH`               | `data/commons.db`                         | `data/` is gitignored; `identity.json` is cached next to it                                                                                                                                         |
+| `NODE_ENV`                      | unset                                     | `production`: no localhost origins, Host must be the 8445 name, owner read from tailscale, TCP peer must be tailscaled                                                                              |
+| `COMMONS_OWNER_LOGIN`           | from `tailscale status`                   | override the owner's tailnet login (never commit it)                                                                                                                                                |
+| `COMMONS_PUBLIC_HOST`           | the 8445 host in production               | the `Host` that identity routes require                                                                                                                                                             |
+| `COMMONS_ARCH_PATH`             | `D:\hub\state\architecture.json`          | `server-map`: the hub's architecture map, read-only                                                                                                                                                 |
+| `COMMONS_PROFILES_REPO`         | `vekbui96/commons-profiles`               | `profiles`: the repo `POST /publish` writes `profiles.json` to (branch `main`)                                                                                                                      |
+| `COMMONS_PROFILES_TOKEN`        | unset                                     | `profiles`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: publish answers `503`. Set with `npm run deploy -- -SetProfilesToken` (elevated); deploys keep it |
+| `COMMONS_NFC_SNAPSHOT_PATH`     | unset (no snapshot)                       | `nfc-controls`: where it writes the public-tag snapshot for the gateway. Deploy sets `D:\services\commons-public\snapshot\public-tags.json`                                                         |
+| `COMMONS_NFC_PUBLIC_DB`         | unset (no import)                         | `nfc-controls`: the gateway's `public.db`, opened read-only, rows treated as untrusted. Deploy sets `D:\services\commons-public\data\public.db`                                                     |
+| `COMMONS_NFC_PUBLIC_LINK_BASE`  | `https://vekbui96.github.io/commons/#/t/` | `nfc-controls`: the start of every tag link                                                                                                                                                         |
+| `COMMONS_NFC_BACKUP_REPO`       | `vekbui96/commons-nfc-tags`               | `nfc-controls`: the public repo the encrypted backup `tags.json` goes to (branch `main`, served by Pages)                                                                                           |
+| `COMMONS_NFC_BACKUP_TOKEN`      | unset                                     | `nfc-controls`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: no backup copy. Set with `npm run deploy -- -SetSecret COMMONS_NFC_BACKUP_TOKEN` (elevated)   |
+| `COMMONS_RESUME_AI_DIR`         | `D:\services\resume-ai`                   | `resume-tailor`: the runner folder (queue, out, bin\config.json)                                                                                                                                    |
+| `COMMONS_RESUME_AI_TASK`        | `\Commons\resume-ai-runner`               | `resume-tailor`: the task commons-api starts with `schtasks /run`                                                                                                                                   |
+| `COMMONS_PLAN_BUDGET_PATH`      | `D:\hub\state\plan-budget.json`           | `resume-tailor`: the hub's plan-budget verdict (`hold` stops runs; missing, invalid or stale = Sonnet)                                                                                              |
+| `COMMONS_RESUME_ARCHIVE_DAYS`   | `90`                                      | `resume-tailor`: archived jobs are deleted after this many days                                                                                                                                     |
+| `COMMONS_RESUME_PRIVATE_ORIGIN` | the 8445 origin                           | `resume-tailor`: the only browser origin its routes accept (plus loopback outside production)                                                                                                       |
 
 ## Database
 
@@ -240,5 +246,24 @@ gateway's `public.db` read-only (contract: `docs/nfc-controls-contract.md`). Thi
 stays tailnet only. An encrypted static backup of link and note tags goes to
 `vekbui96/commons-nfc-tags` (GitHub Pages) when `COMMONS_NFC_BACKUP_TOKEN` is set.
 
-Still to do: add `data\commons.db` (and the gateway's `public.db`, low value) to the
-nightly off-machine backup.
+## Backups of commons.db
+
+commons.db now holds resume text, postings and saved facts (`resume-tailor`), so it is private
+and backed up twice:
+
+- **Local, nightly:** task `commons-api-backup` (SYSTEM, 02:20) runs `scripts/backup-db.mjs`
+  (copied to `D:\services\commons-api-backup\`, SYSTEM and Administrators only): opens commons.db
+  read-only, `VACUUM INTO` a copy, `PRAGMA integrity_check`, skips it when unchanged, keeps 30 in
+  `D:\services\backups\commons-api\` (SYSTEM and Administrators only). Install (elevated):
+  `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-backup-task.ps1 -RunNow`;
+  `-Remove` undoes it and keeps the copies. Restore: stop the service, copy a `commons-<stamp>.db`
+  over `data\commons.db` (delete any `-wal`/`-shm`), start it.
+- **Off-site, nightly:** the hub's `hub-offsite-backup` (02:47, as Ve) already snapshots
+  commons.db the same way into the private repo `vekbui96/server-pc-backups`; that copy now
+  includes resume data too.
+- **Data folder ACL:** `data\` inherits Read for Users and Authenticated Users from
+  `D:\services`. `scripts/secure-data-acl.ps1` (elevated) makes it SYSTEM and Administrators full,
+  Ve read (the hub backup runs as Ve), keeps the commons-public DENY, and saves the old ACL as SDDL
+  in `D:\backups\commons-api\` for `-Restore`. `-Check` verifies without elevation.
+
+The gateway's `public.db` (low value) is in the hub's off-site backup as well.

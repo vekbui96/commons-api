@@ -324,6 +324,239 @@ including the public gateway `commons-public` and the static backup copy, is
 [`docs/nfc-controls-contract.md`](nfc-controls-contract.md), identical in every repo
 that uses it. The public gateway is a separate process and never part of this API.
 
+### `resume-tailor`: private AI rewrite (owner only, private site only)
+
+Saved jobs that move through phases; each phase is one short, tool-less `claude -p` run on
+Ve's Claude Max login, started by the API through the scheduled task
+`\Commons\resume-ai-runner` (runs as Ve). **Private build only**: the public build never
+shows or calls any of this. Design: `D:\projects\plans\2026-12-02-resume-tailor\private-ai-rewrite.md`.
+
+All under `/api/apps/resume-tailor/`. Every answer has `Cache-Control: no-store`. Identity,
+Origin and CSRF errors (see Security) come first; writes need `X-Commons-Token`. **In
+addition, a present `Origin` must be the private origin** (`https://server-pc.tail0e4194.ts.net:8445`,
+or loopback outside production): the Pages origin gets `403 { "ok": false, "error": "origin_not_allowed" }`
+on every route, reads included. Success bodies are `{ "ok": true, ... }`.
+
+**Job states**
+
+```
+queued[analyse] → analysing → needs_answers ──(all answered, or Rewrite now)──┐
+       │                         ▲                                            │
+       └── no open questions ────┼──────────────► queued[rewrite|revise|redo] ◄┘
+                                 │                         │
+                 new questions (once per request)          ▼
+                                 └──────────────────── rewriting → ready → done
+                                                                    │ feedback / redo (from ready or done)
+                                                                    └─► queued[revise|redo]
+failed (run error; retry → queued, same place)   cancelled   archived (deleted after 90 days)
+```
+
+- `state`: `queued | analysing | needs_answers | rewriting | ready | done | archived | failed | cancelled`.
+- `phase` (while `queued`, `analysing` or `rewriting`, else `null`): `analyse | rewrite | revise | redo`.
+- One run at a time across all jobs, **FIFO by the job's original enqueue time** (creation): a
+  job back from `needs_answers`, feedback, redo or retry keeps its place. `queuePosition` is
+  1-based among queued jobs.
+- `waitReason` (queued jobs only, else `null`): `runner_not_installed`, `budget_hold` (plan
+  budget `hold`), `daily_cap` (10 runs per local day by default), `runner_unavailable` (the
+  task did not pick a run up; retried after 5 min). `null` means waiting its turn. These are
+  never request errors.
+- Actions by state: answers in `needs_answers` (and overrides in `ready`/`done`); Rewrite now in
+  `needs_answers`; feedback/redo/done in `ready` (feedback/redo also in `done`); archive in
+  `ready, done, needs_answers, failed, cancelled`; cancel in `queued, analysing, rewriting,
+needs_answers`; retry in `failed`; delete in any state.
+
+**Endpoints**
+
+| Method + path                        | Body                                                 | Success                                    |
+| ------------------------------------ | ---------------------------------------------------- | ------------------------------------------ |
+| `GET /status`                        |                                                      | `200` status (below)                       |
+| `GET /jobs[?state=<s>][&archived=1]` |                                                      | `200 { jobs: [summary], counts }`          |
+| `POST /jobs`                         | `{ jobs: [newJob] }` (1-10) or `{ job: newJob }`     | `201 { jobs: [summary] }`                  |
+| `GET /jobs/:id`                      |                                                      | `200 { job: detail }`                      |
+| `PATCH /jobs/:id`                    | `{ company?, title?, maxRevisions? }` (0-50)         | `200 { job: detail }`                      |
+| `DELETE /jobs/:id`                   |                                                      | `200 {}` (job, versions, history gone now) |
+| `POST /jobs/:id/answers`             | `{ answers: [{ id, has, text?, save? }], rewrite? }` | `200 { job: detail }`                      |
+| `POST /jobs/:id/rewrite-now`         | none                                                 | `200 { job: detail }`                      |
+| `POST /jobs/:id/feedback`            | `{ text, sections? }`                                | `200 { job: detail }` (queued `revise`)    |
+| `POST /jobs/:id/redo`                | `{ text?, sections? }` or none                       | `200 { job: detail }` (queued `redo`)      |
+| `POST /jobs/:id/versions/:n/current` | none                                                 | `200 { job: detail }`                      |
+| `GET /jobs/:id/diff?from=<n>&to=<n>` |                                                      | `200 { diff }`                             |
+| `POST /jobs/:id/done`                | none                                                 | `200 { job: detail }`                      |
+| `POST /jobs/:id/archive`             | none                                                 | `200 { job: detail }`                      |
+| `POST /jobs/:id/cancel`              | none                                                 | `200 { job: detail }`                      |
+| `POST /jobs/:id/retry`               | none                                                 | `200 { job: detail }`                      |
+| `GET /facts`                         |                                                      | `200 { facts: [fact] }`                    |
+| `POST /facts`                        | `{ topic, aliases?, has, text? }`                    | `201 { fact }`                             |
+| `PATCH /facts/:id`                   | `{ topic?, aliases?, has?, text? }`                  | `200 { fact }`                             |
+| `DELETE /facts/:id`                  |                                                      | `200 {}`                                   |
+
+**newJob** (what the keyword step already has; the API stores it):
+
+```json
+{
+  "company": "Example Widgets",
+  "title": "Backend Engineer",
+  "posting": "…30-15000 chars…",
+  "resume": {
+    "text": "…30-20000 chars…",
+    "roles": [{ "employer": "Acme", "title": "Engineer", "dates": "2021-2024" }]
+  },
+  "keywords": { "matched": ["TypeScript"], "missing": ["Kubernetes"] },
+  "coverage": { "score": 50 },
+  "draft": { "sections": [{ "id": "summary", "heading": "Summary", "lines": ["…"] }] },
+  "questions": [
+    {
+      "topic": "PostgreSQL",
+      "key": "postgresql",
+      "aliases": ["postgres", "sql"],
+      "prompt": "Have you used PostgreSQL?",
+      "answer": { "has": true, "text": "…" }
+    }
+  ]
+}
+```
+
+- `company`, `title` optional (≤ 120). `roles` ≤ 30 (`employer` required, ≤ 200 each field).
+  Keywords ≤ 200 each list (≤ 80 chars). `coverage` any object ≤ 4000 chars of JSON.
+- `draft.sections`: 1-30, `id` `^[A-Za-z0-9_-]{1,40}$` unique, `heading` ≤ 120, ≤ 60 `lines`
+  of ≤ 600, ≤ 25000 chars in all.
+- `questions` (the keyword step's gap questions, ≤ 40): `topic` required (≤ 120); `key` is the
+  keyword step's canonical key (default: the topic) and `aliases` its alias list (≤ 20): both
+  are what makes saved facts alias-aware. `prompt` defaults to "Do you have experience with
+  <topic>?". An `answer` here makes the question `answered`. The API numbers them `q1…`.
+
+**summary** (list items, and the `POST /jobs` answer):
+
+```
+{ id, state, phase, company, title, createdAt, updatedAt, enqueuedAt, queuePosition, waitReason,
+  openQuestions, questions, currentVersion, versions, revisions, maxRevisions, error, archivedAt }
+```
+
+`questions` and `versions` are counts here; `counts` (list) is `{ <state>: n }` over all
+jobs. `GET /jobs` hides archived jobs unless `archived=1` or `state=archived`.
+
+**detail** (`GET /jobs/:id` and every job action): the summary fields, but `questions` and
+`versions` are the full lists, plus `input` (the stored newJob fields: `posting`, `resume`,
+`keywords`, `coverage`, `draft`), `notes: string[]` (the analyse run's notes), `pending`
+(`null`, or `{ phase: "rewrite"|"revise"|"redo", feedback, questionRound: 0|1 }`: the rewrite
+request in progress) and `history: [{ at, from, to, note }]` (state changes; notes never hold text).
+
+**question**:
+
+```
+{ id: "q3", topic, key, aliases: [], prompt, why, origin: "keyword"|"analyse"|"rewrite"|"feedback",
+  status: "open"|"answered"|"skipped"|"context", answer: { has, text } | null,
+  proposedAnswer: string | null, factId: string | null, saved: boolean }
+```
+
+- `context`: answered from a saved fact (`factId`); show "answered from your saved context"
+  with an Override (answer it like any question).
+- `origin: "feedback"` with `proposedAnswer`: a new fact the model found in Ve's feedback. It is
+  never used until Ve confirms it (one tap: send `proposedAnswer` as the text, `has: true`).
+- `skipped`: left open at Rewrite now; never filled in, always listed in the version's
+  `gapsRefused` with reason `skipped`.
+
+**Answers** (`POST /jobs/:id/answers`): each `{ id, has, text?, save? }`. `save` defaults to
+`true`: the answer is also upserted into My context (by key/aliases; the latest answer wins).
+`save: false` is "Use for this job only". In `needs_answers`, when nothing is left open (or
+`rewrite: true`), open questions become `skipped` and the job is queued for its rewrite
+request. In `ready`/`done`, answers only update the job (no run); send feedback or redo to use
+them. Unknown question id: `400 bad_request` with `field`. **Rewrite now** = answers with
+`rewrite: true` and no answers.
+
+**Feedback / redo**: `text` ≤ 4000 (required for feedback), `sections` = section ids it aims
+at (optional). Each counts one revision; at `maxRevisions` (default 5, `PATCH` up to 50) the
+answer is `409 revision_cap` with `revisions`, `maxRevisions`. Feedback revises the current
+version; redo starts again from the resume and draft, ignoring earlier versions. Feedback can
+steer emphasis, order, length, wording and removals but cannot add facts: a new fact in it
+comes back as a `feedback` question (job → `needs_answers`); if the request already asked once,
+it is left out and listed with reason `feedback_unconfirmed`.
+
+**version** (`detail.versions[]`, oldest first; `currentVersion` is the picked one, newest by default):
+
+```
+{ n, kind: "rewrite"|"revise"|"redo", feedback: { text, sections } | null, model, runId, createdAt,
+  result: {
+    sections: [{ id, heading, lines: [] }],
+    changes: [{ sectionId, kind, detail, source }],          // source: resume | answer:<qid> | fact:<id> | feedback
+    keywordsUsed: [{ keyword, sectionId }],
+    gapsRefused: [{ requirement, reason }],                  // not_in_resume|unconfirmed|skipped|declined|would_need_invention|feedback_unconfirmed
+    notes: []
+  },
+  warnings: [{ kind, value, sectionId, note? }],
+  factsUsed: [{ factId, questionId, topic, has, text, via: "context"|"answer" }] }
+```
+
+- `warnings` come from the deterministic post-check: `unverified_year`, `unverified_number`,
+  `unverified_email`, `unverified_url`, `unverified_phone` (a value not in the resume, the
+  confirmed answers or the facts the run had; `note` says "only in the posting" or "only in
+  your feedback" when that is where it came from), and `role_changed` (`value` = employer,
+  `sectionId: null`, `note` = the title/dates that no longer appear). Warnings never block.
+- `factsUsed` is a snapshot: editing or deleting a fact never changes a version.
+- Copy/download are client-side. Render every string as text, never HTML.
+
+**diff** (`GET /jobs/:id/diff?from=1&to=3`): `{ from, to, sections: [{ id, change:
+"added"|"removed"|"changed"|"same", from: section|null, to: section|null }] }`, in the `to`
+order with removed sections last.
+
+**fact** (My context; never expires; separate from jobs):
+
+```
+{ id: "f_…", topic, key, aliases: [], has, text, sourceJobId: string|null, sourceDate, createdAt, updatedAt }
+```
+
+- A fact matches a question when the normalised keys are equal or the alias sets overlap
+  (normalised: lower case, trimmed, spaces collapsed, keeps `+ # .`).
+- New jobs are pre-answered from matching facts; only facts matching the job's questions or
+  keywords (≤ 40) go to a run. Facts count as evidence for the post-check.
+- `POST /facts`: a fact by hand (`sourceJobId: null`); a fact with the same key or an
+  overlapping alias is `409 fact_conflict` with its `factId` (edit that one). `PATCH`: changing
+  the topic re-keys it (the old key becomes an alias; a clash with another fact's key is
+  `409 fact_conflict`).
+
+**status** (`GET /status`):
+
+```json
+{
+  "ok": true,
+  "runner": { "installed": true },
+  "budget": { "verdict": "normal", "reason": "plan budget normal" },
+  "model": "claude-opus-5-5",
+  "today": { "runs": 3, "cap": 10, "resetsAt": "2026-12-03T08:00:00.000Z" },
+  "active": { "jobId": "j_…", "phase": "rewrite", "since": "…" },
+  "queued": 2,
+  "waitReason": null,
+  "counts": { "queued": 2, "rewriting": 1, "ready": 4 },
+  "changeSeq": 41
+}
+```
+
+- `budget.verdict`: `normal` (Opus), `no-opus` or `unknown` (missing, invalid or stale budget
+  file: Sonnet), `hold` (nothing runs; `model: null`).
+- **Live updates:** poll `GET /status` every 3 s while anything is queued or running, every
+  30 s otherwise; refetch the list (and an open job) when `changeSeq` changes.
+
+**Job `error`** (state `failed`): `timeout` (3 min), `max_turns`, `invalid_output`,
+`invalid_job`, `claude_not_logged_in`, `runner_misconfigured`, `runner_failed`. Offer Retry.
+
+**Errors** (body `{ "ok": false, "error": "<code>", ... }`):
+
+| Status | `error`              | When                                                               |
+| ------ | -------------------- | ------------------------------------------------------------------ |
+| `400`  | `bad_request`        | malformed body or query; `field` names the first bad field         |
+| `413`  | `input_too_large`    | a field over its limit; `field`, `max`                             |
+| `403`  | `origin_not_allowed` | a present `Origin` that is not the private origin (Pages included) |
+| `404`  | `not_found`          | unknown job or fact id, or unknown path                            |
+| `409`  | `invalid_state`      | the action is not allowed in the job's state; `state`              |
+| `409`  | `revision_cap`       | feedback/redo at the cap; `revisions`, `maxRevisions`              |
+| `409`  | `version_not_found`  | no such version for `current` or `diff`                            |
+| `409`  | `fact_conflict`      | a fact with that key/alias exists; `factId` (on `POST /facts`)     |
+
+**Privacy:** jobs, versions and facts live in commons.db on server-pc (tailnet only, owner
+only). Archived jobs are deleted after 90 days; `DELETE` removes a job at once; facts stay
+until Ve deletes them. Logs and usage records hold ids, phases, models, outcomes, sizes and
+timings only, never text.
+
 ## Key-value storage
 
 - Each app gets a key-value store on the server, scoped to its id (JSON values).
