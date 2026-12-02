@@ -222,4 +222,4 @@ export function createProfilesRouter({
   return router;
 }
 
-export default defineAppRouter(({ kv, env }) => createProfilesRouter({ kv, env }));
+export default defineAppRouter(({ kv, env, log }) => createProfilesRouter({ kv, env, log }));

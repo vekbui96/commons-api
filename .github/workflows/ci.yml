@@ -22,6 +22,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Vendored node-kit matches its pin (no homelab access needed)
+        run: node scripts/sync-node-kit.mjs --check
       - name: Verify (format, typecheck, lint, test)
         run: npm run verify
       - name: Build (plain JS in dist/)
@@ -30,7 +32,10 @@ jobs:
         run: |
           NODE_ENV=production COMMONS_PORT=8790 COMMONS_DB_PATH="$RUNNER_TEMP/commons.db" node dist/index.js &
           for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:8790/api/health; then
+            if body=$(curl -fsS http://127.0.0.1:8790/api/health); then
+              echo "$body"
+              # the standard health shape (homelab docs/standards.md) plus the older fields
+              echo "$body" | grep -q '"app":"commons-api"' && echo "$body" | grep -q '"service":"commons"' || exit 1
               # owner-only routes refuse a request with no tailnet identity
               code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/api/session)
               echo; echo "/api/session -> $code"

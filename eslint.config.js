@@ -6,7 +6,7 @@ import appBoundaries from "./eslint/app-boundaries.js";
 
 export default tseslint.config(
   {
-    ignores: ["dist", "coverage", "node_modules", "data", ".claude/worktrees"],
+    ignores: ["dist", "coverage", "node_modules", "data", "vendor", ".claude/worktrees"],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

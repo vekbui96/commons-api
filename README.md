@@ -24,8 +24,9 @@ commons-api/
 │  │  ├─ db.ts          node:sqlite + append-only migrations
 │  │  ├─ kv.ts          key-value store scoped to one app
 │  │  ├─ apps.ts        discovers src/apps/<id>/routes.ts
-│  │  ├─ security.ts    origin allowlist, owner identity, CSRF on writes
-│  │  ├─ tailscale.ts   owner login + tailnet IPs from tailscale, tailscaled peer check
+│  │  ├─ security.ts    origin allowlist, owner identity, CSRF on writes (adapts the kit's owner middleware)
+│  │  ├─ tailscale.ts   owner login + tailnet IPs from tailscale, tailscaled peer check (from the kit)
+│  │  ├─ log.ts         the JSON logger and the build version
 │  │  └─ index.ts       the public interface apps import
 │  │  ├─ github.ts      shared: write one file to a GitHub repo (profiles, nfc-controls)
 │  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, profiles, nfc-controls, resume-tailor)
@@ -33,6 +34,7 @@ commons-api/
 ├─ runner/              resume-tailor AI runner (PowerShell, scheduled task as Ve; see runner/README.md)
 ├─ scripts/             check-app.ps1 (one app), build.mjs (dist/), deploy.ps1, backup-db.mjs + install-backup-task.ps1, secure-data-acl.ps1
 ├─ test/                server tests, lint-rule tests, a fixture app
+├─ vendor/node-kit/     @homelab/node-kit, vendored (never edit; scripts/sync-node-kit.mjs)
 └─ docs/                api-contract.md, nfc-controls-contract.md, templates/app-CLAUDE.md
 ```
 
@@ -41,10 +43,11 @@ commons-api/
   The entry point finds it on start and mounts it under `/api/apps/<id>/`.
 - `ctx.env(name)` reads a `COMMONS_*` environment variable (trimmed, empty is
   `undefined`; any other name throws), so apps never import `src/config.ts`.
-- `ctx` has `id`, `kv` (key-value store scoped to the app) and `db` (the shared
-  database; prefix any tables an app adds with its id).
-- Core routes: `GET /api/health` (open) and `GET /api/session` (owner only:
-  login + CSRF token).
+- `ctx` has `id`, `kv` (key-value store scoped to the app), `db` (the shared
+  database; prefix any tables an app adds with its id) and `log(msg)` (one JSON
+  log line tagged with the app id; never request text or personal data).
+- Core routes: `GET /api/health` (open; the homelab standard shape plus the older
+  fields) and `GET /api/session` (owner only: login + CSRF token).
 - **Everything under `/api/apps/` is owner only** (Tailscale identity from
   `tailscale serve`), and its writes need an allowed `Origin` plus the CSRF
   token in `X-Commons-Token`. Core enforces this before any app router runs, so
@@ -120,6 +123,30 @@ PowerShell script (`scripts/check-app.ps1`), for this Windows box.
 | `COMMONS_PLAN_BUDGET_PATH`      | `D:\hub\state\plan-budget.json`           | `resume-tailor`: the hub's plan-budget verdict (`hold` stops runs; missing, invalid or stale = Sonnet)                                                                                              |
 | `COMMONS_RESUME_ARCHIVE_DAYS`   | `90`                                      | `resume-tailor`: archived jobs are deleted after this many days                                                                                                                                     |
 | `COMMONS_RESUME_PRIVATE_ORIGIN` | the 8445 origin                           | `resume-tailor`: the only browser origin its routes accept (plus loopback outside production)                                                                                                       |
+
+## Shared kit, logs and request IDs
+
+`vendor/node-kit/` is a pinned copy of `@homelab/node-kit` from the private repo
+`vekbui96/homelab` (`packages/node-kit`; the standards are its `docs/standards.md`).
+The pin is `nodeKit` in `package.json` (version + tree hash).
+
+```powershell
+node scripts/sync-node-kit.mjs              # re-copy the pinned version from D:\projects\homelab (or HOMELAB_DIR)
+node scripts/sync-node-kit.mjs --pin 0.2.0  # move to another released version
+node scripts/sync-node-kit.mjs --check      # what test/node-kit-vendor.test.ts runs (no homelab needed)
+```
+
+Never edit the vendored files: the test (and so `npm run verify` and CI) fails
+when they differ from the pin.
+
+- **Logs:** one JSON object per line on stdout (`D:\services\logs\commons-api.out.log`):
+  `{ "ts", "level", "app": "commons-api", "msg", "requestId"?, ... }`. Every request
+  gets an access line (`msg: "request"`, method, path without query, status,
+  durationMs, requestId). Field names that look personal or secret are redacted.
+- **Request IDs:** a well-formed `X-Request-Id` is accepted, otherwise one is
+  generated; it is echoed on every answer and appears in the logs.
+- **Version:** `npm run build` bakes `<package version>+<commit>` into the build;
+  `/api/health` reports it (`"dev"` under tsx).
 
 ## Database
 

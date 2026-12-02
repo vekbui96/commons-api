@@ -422,4 +422,6 @@ export function createNfcRouter({
   return router;
 }
 
-export default defineAppRouter(({ db, kv, env }) => createNfcRouter({ db, kv, env, background: true }));
+export default defineAppRouter(({ db, kv, env, log }) =>
+  createNfcRouter({ db, kv, env, log, background: true }),
+);

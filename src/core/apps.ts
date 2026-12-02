@@ -23,6 +23,11 @@ export interface AppContext {
    * Read at call time. Any other name throws: apps never read arbitrary env.
    */
   env(name: string): string | undefined;
+  /**
+   * Writes one JSON log line for this app (`{ ts, level, app, msg, appId }`). Ids, counts, codes and
+   * timings only: never text from requests or stored data, never personal data.
+   */
+  log(msg: string): void;
 }
 
 const ENV_NAME = /^COMMONS_[A-Z0-9_]+$/;

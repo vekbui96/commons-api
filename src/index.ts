@@ -14,9 +14,11 @@ import {
   writeIdentityCache,
 } from "./core/tailscale";
 import { createServer } from "./server";
+import { createAppLogger, VERSION } from "./core/log";
 
 const config = loadConfig();
-const log = (msg: string) => console.log(`${new Date().toISOString()} ${msg}`);
+const logger = createAppLogger();
+const log = (msg: string) => logger.info(msg);
 const db = openDatabase(config.dbPath);
 const apps = await discoverApps(config.appsDir);
 
@@ -31,7 +33,7 @@ const security: SecurityConfig = {
 
 if (config.production) {
   if (process.platform === "win32") security.peerCheck = makePeerCheck(config.port, log);
-  else log("warning: no peer check off Windows; identity headers are trusted from any loopback client");
+  else logger.warn("no peer check off Windows; identity headers are trusted from any loopback client");
   // Owner login and this node's tailnet IPs: COMMONS_OWNER_LOGIN wins for the login; tailscale status
   // fills the rest (retried until it answers), with the last answer cached next to the database.
   const cached = readIdentityCache(config.identityCachePath);
@@ -54,12 +56,15 @@ if (config.production) {
   void loadIdentity();
 }
 
-const server = createServer({ db, security, apps });
+const server = createServer({ db, security, apps, log: logger });
 const listener = server.listen(config.port, config.host, () => {
   const mounted = apps.length ? apps.map((a) => a.id).join(", ") : "none";
-  log(
-    `commons server on http://${config.host}:${config.port} (${config.production ? "production" : "development"}; db ${config.dbPath}; apps: ${mounted})`,
-  );
+  logger.info(`commons server on http://${config.host}:${config.port}`, {
+    version: VERSION,
+    mode: config.production ? "production" : "development",
+    db: config.dbPath,
+    apps: mounted,
+  });
 });
 
 function shutdown() {

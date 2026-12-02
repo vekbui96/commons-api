@@ -34,6 +34,13 @@ working on that app.
   `D:\projects\commons\docs\api-contract.md` together, and update the front
   end's `src/api/client.ts` to match.
 - No secrets or emails in the repo; config comes from environment variables.
+- **Shared kit:** `vendor/node-kit/` is `@homelab/node-kit` (private `vekbui96/homelab`,
+  standards in its `docs/standards.md`): JSON logger, request IDs, health, owner middleware,
+  job table. **Never edit it**; change the kit in homelab, release, then
+  `node scripts/sync-node-kit.mjs` (pin in `package.json` `nodeKit`). A test fails on drift.
+  Only core imports it; apps get `ctx.log`.
+- Logs are JSON lines (`{ts, level, app, msg, requestId, …}`): ids, codes, counts and
+  timings only, never request text or personal data.
 
 ## The wall between apps
 

@@ -1,5 +1,6 @@
 /**
- * The security contract (docs/api-contract.md, "Security"):
+ * The security contract (docs/api-contract.md, "Security"), enforced by the shared owner middleware in
+ * vendor/node-kit (owner.ts, from vekbui96/homelab). This file only adapts Commons' config to it.
  *
  * - Origins: a request whose Origin is present and not allowed is refused, on
  *   every /api path. Allowed cross-origin requests get CORS headers; a preflight
@@ -16,18 +17,22 @@
  * - Writes (POST/PUT/PATCH/DELETE) need an allowed Origin and the per-boot CSRF
  *   token from GET /api/session in X-Commons-Token.
  */
-import crypto from "node:crypto";
-import type { Socket } from "node:net";
-import type { NextFunction, Request, RequestHandler, Response } from "express";
+import type { RequestHandler } from "express";
+import {
+  newCsrfToken,
+  originAllowed,
+  originGuard as kitOriginGuard,
+  requireCsrf as kitRequireCsrf,
+  requireOwner as kitRequireOwner,
+  type OwnerConfig,
+  type PeerCheck,
+  type PeerVerdict,
+} from "../../vendor/node-kit/index.ts";
+
+export { newCsrfToken, originAllowed };
+export type { PeerCheck, PeerVerdict };
 
 export const TOKEN_HEADER = "X-Commons-Token";
-const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-
-export interface PeerVerdict {
-  ok: boolean;
-  why?: string;
-}
-export type PeerCheck = (socket: Socket) => Promise<PeerVerdict>;
 
 /**
  * Mutable on purpose: production fills ownerLogin and selfIps in once
@@ -50,28 +55,22 @@ export interface SecurityConfig {
   csrfToken: string;
 }
 
-export function newCsrfToken(): string {
-  return crypto.randomBytes(32).toString("hex");
-}
-
-export function originAllowed(origin: string, allowed: (string | RegExp)[]): boolean {
-  return allowed.some((rule) => (typeof rule === "string" ? rule === origin : rule.test(origin)));
-}
-
-function refuse(res: Response, status: number, error: string) {
-  res.status(status).set("Cache-Control", "no-store").json({ error });
-}
-
-function header(req: Request, name: string): string | undefined {
-  const value = req.headers[name.toLowerCase()];
-  return typeof value === "string" ? value : undefined;
-}
-
-function tokenMatches(given: string | undefined, token: string): boolean {
-  if (!given || !token) return false;
-  const a = Buffer.from(given);
-  const b = Buffer.from(token);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+/** A live view of the Commons config in the kit's shape (read on every request). */
+function ownerView(sec: SecurityConfig): OwnerConfig {
+  return {
+    get ownerLogin() {
+      return sec.ownerLogin;
+    },
+    get hosts() {
+      return sec.publicHost ? [sec.publicHost] : null;
+    },
+    get selfIps() {
+      return sec.selfIps;
+    },
+    get peerCheck() {
+      return sec.peerCheck;
+    },
+  };
 }
 
 /**
@@ -79,67 +78,15 @@ function tokenMatches(given: string | undefined, token: string): boolean {
  * one and answers preflights (before any identity check: preflights carry none).
  */
 export function originGuard(sec: SecurityConfig): RequestHandler {
-  return (req, res, next) => {
-    res.vary("Origin");
-    const origin = header(req, "origin");
-    if (origin === undefined) return next();
-    if (!originAllowed(origin, sec.allowedOrigins)) return refuse(res, 403, "origin_not_allowed");
-    res.set("Access-Control-Allow-Origin", origin);
-    if (req.method === "OPTIONS" && header(req, "access-control-request-method")) {
-      res.set({
-        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE",
-        "Access-Control-Allow-Headers": `Content-Type, ${TOKEN_HEADER}`,
-        "Access-Control-Max-Age": "600",
-      });
-      if (
-        header(req, "access-control-request-private-network") === "true" &&
-        sec.privateNetworkOrigins.includes(origin)
-      ) {
-        res.set("Access-Control-Allow-Private-Network", "true");
-      }
-      res.status(204).end();
-      return;
-    }
-    next();
-  };
+  return kitOriginGuard(sec, { tokenHeader: TOKEN_HEADER });
 }
 
 /** The owner's identity, from tailscale serve, through the checks above. */
 export function requireOwner(sec: SecurityConfig): RequestHandler {
-  return (req, res, next) => {
-    void checkOwner(sec, req).then(
-      (failure) => (failure ? refuse(res, failure.status, failure.error) : next()),
-      next,
-    );
-  };
-}
-
-async function checkOwner(
-  sec: SecurityConfig,
-  req: Request,
-): Promise<{ status: number; error: string } | null> {
-  if (!sec.ownerLogin) return { status: 503, error: "identity_not_ready" };
-  if (sec.peerCheck) {
-    const peer = await sec.peerCheck(req.socket);
-    if (!peer.ok) return { status: 403, error: "not_via_tailscale" };
-  }
-  const login = header(req, "tailscale-user-login");
-  if (!login) return { status: 401, error: "identity_required" };
-  if (sec.publicHost && header(req, "host") !== sec.publicHost) return { status: 403, error: "wrong_host" };
-  if (login.toLowerCase() !== sec.ownerLogin.toLowerCase()) return { status: 403, error: "not_owner" };
-  const from = (header(req, "x-forwarded-for") ?? "").split(",")[0]!.trim();
-  if (!from || sec.selfIps.includes(from)) return { status: 403, error: "self_request" };
-  return null;
+  return kitRequireOwner(ownerView(sec));
 }
 
 /** On identity routes: writes need an allowed Origin and the CSRF token. */
 export function requireCsrf(sec: SecurityConfig): RequestHandler {
-  return (req: Request, res: Response, next: NextFunction) => {
-    if (!WRITE_METHODS.has(req.method)) return next();
-    const origin = header(req, "origin");
-    if (!origin || !originAllowed(origin, sec.allowedOrigins)) return refuse(res, 403, "origin_required");
-    if (!tokenMatches(header(req, TOKEN_HEADER), sec.csrfToken))
-      return refuse(res, 403, "csrf_token_invalid");
-    next();
-  };
+  return kitRequireCsrf(sec, { tokenHeader: TOKEN_HEADER });
 }

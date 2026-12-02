@@ -237,4 +237,4 @@ export function createResumeRouter(deps: ResumeDeps): { router: Router; service:
   return { router, service };
 }
 
-export default defineAppRouter(({ db, kv, env }) => createResumeRouter({ db, kv, env }).router);
+export default defineAppRouter(({ db, kv, env, log }) => createResumeRouter({ db, kv, env, log }).router);
