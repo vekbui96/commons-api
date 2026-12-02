@@ -1,0 +1,93 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sections", "changes", "keywordsUsed", "gapsRefused", "questions", "notes"],
+  "properties": {
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "heading", "lines"],
+        "properties": {
+          "id": { "type": "string" },
+          "heading": { "type": "string" },
+          "lines": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sectionId", "kind", "detail", "source"],
+        "properties": {
+          "sectionId": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "reworded",
+              "reordered",
+              "emphasized",
+              "condensed",
+              "removed",
+              "added_from_answer",
+              "feedback"
+            ]
+          },
+          "detail": { "type": "string" },
+          "source": { "type": "string" }
+        }
+      }
+    },
+    "keywordsUsed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["keyword", "sectionId"],
+        "properties": { "keyword": { "type": "string" }, "sectionId": { "type": "string" } }
+      }
+    },
+    "gapsRefused": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["requirement", "reason"],
+        "properties": {
+          "requirement": { "type": "string" },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "not_in_resume",
+              "unconfirmed",
+              "skipped",
+              "declined",
+              "would_need_invention",
+              "feedback_unconfirmed"
+            ]
+          }
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["topic", "prompt", "why", "proposedAnswer"],
+        "properties": {
+          "topic": { "type": "string" },
+          "prompt": { "type": "string" },
+          "why": { "type": "string" },
+          "proposedAnswer": { "type": "string" }
+        }
+      }
+    },
+    "notes": { "type": "array", "items": { "type": "string" } }
+  }
+}

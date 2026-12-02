@@ -1,0 +1,11 @@
+{
+  "_readme": "Ve's file: the resume-tailor runner's limits. Installed to D:\\services\\resume-ai\\bin\\config.json; commons-api reads dailyCap and models from the installed copy. Edit here and reinstall with install-runner.ps1 -BinOnly.",
+  "dailyCap": 10,
+  "timeoutMinutes": 3,
+  "maxTurns": 3,
+  "maxBudgetUsd": 1.0,
+  "effort": "medium",
+  "graceSeconds": 20,
+  "models": { "normal": "claude-opus-5-5", "fallback": "claude-sonnet-5-5" },
+  "budgetFile": "D:\\hub\\state\\plan-budget.json"
+}
