@@ -143,13 +143,13 @@ function Copy-Bin {
 function Grant-TaskRun {
     param($t)
     $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
-    $task = $svc.GetFolder($t.Path.TrimEnd('\')).GetTask($t.Name)
-    $sd = $task.GetSecurityDescriptor(4)   # DACL only
+    $comTask = $svc.GetFolder($t.Path.TrimEnd('\')).GetTask($t.Name)
+    $sd = $comTask.GetSecurityDescriptor(4)   # DACL only
     if ($sd -notmatch [regex]::Escape(";;;$sid)")) {
-        $task.SetSecurityDescriptor($sd + "(A;;GRGX;;;$sid)", 0)
+        $comTask.SetSecurityDescriptor($sd + "(A;;GRGX;;;$sid)", 0)
         Write-Host "granted $User run access on $($t.Path)$($t.Name)"
     }
-    if ($task.GetSecurityDescriptor(4) -notmatch [regex]::Escape(";;;$sid)")) { throw "could not grant $User run access on $($t.Path)$($t.Name)" }
+    if ($comTask.GetSecurityDescriptor(4) -notmatch [regex]::Escape(";;;$sid)")) { throw "could not grant $User run access on $($t.Path)$($t.Name)" }
 }
 
 function Register-LaneTask {
@@ -160,15 +160,15 @@ function Register-LaneTask {
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes $t.LimitMinutes) `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType $LogonType -RunLevel Limited
-    $task = New-ScheduledTask -Action $action -Settings $settings -Principal $principal -Description $t.Description
+    $taskDef = New-ScheduledTask -Action $action -Settings $settings -Principal $principal -Description $t.Description
     if ($LogonType -eq 'Password') {
         if (-not $script:pw) {
             $sec = Read-Host -AsSecureString "Password for $User (stored by Task Scheduler)"
             $script:pw = (New-Object System.Net.NetworkCredential('', $sec)).Password
         }
-        Register-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -InputObject $task -User $User -Password $script:pw -Force | Out-Null
+        Register-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -InputObject $taskDef -User $User -Password $script:pw -Force | Out-Null
     } else {
-        Register-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -InputObject $task -Force | Out-Null
+        Register-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -InputObject $taskDef -Force | Out-Null
     }
     if ($LaneName -eq 'background') { Grant-TaskRun $t }
     Write-Host "registered $($t.Path)$($t.Name) (lane $LaneName, no trigger, $LogonType as $User, IgnoreNew, $($t.LimitMinutes) min)"
