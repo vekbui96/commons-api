@@ -221,7 +221,7 @@ inherits Read for `BUILTIN\Users` (every local account, unelevated processes and
 `NT SERVICE\*` accounts included). Every deploy path that installs or rewrites the
 service (deploy, `-SetSecret`, `-Rollback`) gives that key a protected DACL, SYSTEM and
 Administrators only (the service runs as LocalSystem), and fails loudly if it is still
-broadly readable (`scripts/service-acl.ps1`, tested in `test/service-acl.test.ts`).
+broadly readable (the shared ServiceOps module from `vekbui96/homelab`, vendored in `vendor/ps-service-ops/`, pinned in `scripts/ps-service-ops.pin.json` and loaded by `scripts/service-acl.ps1`; tested in `test/service-acl.test.ts` and `test/ps-service-ops.test.ts`. Never edit the vendored copy: `scripts/sync-ps-service-ops.ps1 -Pin <version>`).
 The first change saves the old ACL as SDDL (never the values) in `D:\backups\commons-api\`.
 
 ```powershell

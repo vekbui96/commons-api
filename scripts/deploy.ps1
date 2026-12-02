@@ -33,12 +33,16 @@
   The service's Parameters registry key holds AppEnvironmentExtra (secrets included).
   Every path here that installs the service or rewrites its settings (deploy,
   -SetSecret, -Rollback, -SecureKey) leaves that key private: SYSTEM and Administrators
-  only (scripts/service-acl.ps1), backing up the old ACL to -BackupDir the first time,
-  and fails loudly if it is still broadly readable. scripts/check-key-acl.ps1 is the
-  unelevated after-check.
+  only, backing up the old ACL to -BackupDir the first time, and fails loudly if it is
+  still broadly readable or a non-admin token can open it. scripts/check-key-acl.ps1 is
+  the unelevated after-check. That logic, the env editor and the health probe come from
+  the shared ServiceOps module (vendor/ps-service-ops, loaded by scripts/service-acl.ps1).
 
   Every deploy keeps extra service variables it does not manage (such as
-  COMMONS_PROFILES_TOKEN) and prints variable names only, never values.
+  COMMONS_PROFILES_TOKEN) and prints variable names only, never values. Variables are
+  written straight to the registry (never on an nssm command line, where any local
+  process could read them), and empty-valued ones are dropped: NSSM 2.24 ignores every
+  variable after an empty one.
 #>
 param(
   [switch]$Rollback,
@@ -78,18 +82,12 @@ function Exec([string]$what, [scriptblock]$cmd) {
   if ($LASTEXITCODE -ne 0) { Fail "$what (exit $LASTEXITCODE)" }
 }
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-  [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $admin) { Fail 'run this from an elevated shell (NSSM needs it)' }
+if (-not (Test-IsElevated)) { Fail 'run this from an elevated shell (NSSM needs it)' }
 
-function Wait-Healthy([int]$seconds = 25) {
-  for ($i = 0; $i -lt $seconds; $i++) {
-    try {
-      $r = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 3
-      if ($r.ok -eq $true -and $r.service -eq 'commons') { return $r }
-    } catch { }
-    Start-Sleep -Seconds 1
-  }
+function Wait-Healthy([int]$seconds = 40) {
+  # ok: true and service: commons, 3 answers in a row from the same listener PID; the parsed body.
+  $h = Wait-HttpHealthy -Url $healthUrl -Test { param($text) Test-HealthOkBody $text 'commons' } -TimeoutSec $seconds -IntervalSec 1 -StableChecks 3 -Port $port
+  if ($h) { return (ConvertFrom-HealthBody $h.Body) }
   return $null
 }
 
@@ -142,12 +140,14 @@ function Install-Service {
     'COMMONS_ARCH_PATH=D:\hub\state\architecture.json',
     "COMMONS_NFC_SNAPSHOT_PATH=$nfcSnapshot", "COMMONS_NFC_PUBLIC_DB=$nfcPublicDb"
   )
+  Protect-Key | Out-Null   # private before anything is written (nssm install creates it readable)
   Set-ServiceEnv $managed
   Protect-Key | Out-Null
 }
 
 function Protect-Key {
   # Idempotent: SYSTEM + Administrators only (LocalSystem is the only account the service runs as).
+  # Backup, restrict, re-read, non-admin probe; restores the old ACL itself if the probe fails.
   try { $b = Protect-ServiceParamsKey -Service $service -BackupDir $BackupDir }
   catch { Fail "Parameters key: $($_.Exception.Message)" }
   if ($b) { Say "Parameters key made private; old ACL saved to $b (undo: -RestoreKeyAcl `"$b`")" }
@@ -155,38 +155,28 @@ function Protect-Key {
   return $b
 }
 
-function Get-ServiceEnv {
-  # NSSM prints UTF-16; strip NULs. Never print these lines: they can hold secrets.
-  if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { return @() }
-  $raw = & $nssm get $service AppEnvironmentExtra 2>$null
-  return @($raw | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -match '^[A-Za-z_][A-Za-z0-9_]*=' })
-}
-
-function Write-ServiceEnv([string[]]$all) {
-  Exec 'nssm set AppEnvironmentExtra' { & $nssm set $service AppEnvironmentExtra @all | Out-Null }
-  Say "service env: $((($all | ForEach-Object { ($_ -split '=', 2)[0] }) -join ', '))"
-}
-
 function Set-ServiceEnv([string[]]$entries) {
   # Sets these entries and keeps every other extra variable already on the service
   # (e.g. COMMONS_PROFILES_TOKEN from -SetProfilesToken), so a deploy never drops a secret.
-  $keys = @($entries | ForEach-Object { ($_ -split '=', 2)[0] })
-  $kept = @(Get-ServiceEnv | Where-Object { $keys -notcontains ($_ -split '=', 2)[0] })
-  Write-ServiceEnv (@($entries) + $kept)
+  # Registry, not nssm set; names only are printed.
+  try { Set-NssmServiceEnv -Service $service -List (Merge-NssmEnvList -Current (Get-NssmServiceEnv $service) -Entries $entries) }
+  catch { Fail "AppEnvironmentExtra: $($_.Exception.Message)" }
 }
 
 function Set-Secret([string]$name) {
   # Prompts (never a parameter): the value stays out of history, scrollback and transcripts.
   if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Fail "service $service is not installed; deploy first" }
+  # Over a non-interactive ssh command Read-Host reads EOF, which would REMOVE the secret.
+  if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { Fail 'needs an interactive console (use ssh -t or a console)' }
+  Protect-Key | Out-Null   # private before the value is written
   $secure = Read-Host -AsSecureString -Prompt "$name (Enter alone removes it)"
   $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
   try { $value = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr).Trim() }
   finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
   if ($value -match '\s') { Fail "$name contains whitespace" }
-  $all = @(Get-ServiceEnv | Where-Object { ($_ -split '=', 2)[0] -ne $name })
-  if ($value) { $all += "$name=$value" }
+  try { Set-NssmServiceEnvValue -Service $service -Key $name -Value $value }
+  catch { $value = $null; Fail "AppEnvironmentExtra: $($_.Exception.Message)" }
   $value = $null
-  Write-ServiceEnv $all
   Protect-Key | Out-Null
   Stop-Api
   if (-not (Restart-Api "secret $name")) { Fail "$healthUrl is not healthy after the restart; see $logDir\commons-api.err.log" }
@@ -240,15 +230,11 @@ function Invoke-Rollback {
 function Invoke-SecureKey {
   if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Fail "service $service is not installed; deploy first" }
   $b = Protect-Key
-  Stop-Api
-  if (Restart-Api 'private Parameters key') { return }
-  if ($b) {
-    Write-Host 'health did not come up; restoring the old key ACL' -ForegroundColor Yellow
-    Restore-ServiceParamsKey $service $b
-    Stop-Api
-    Restart-Api 'key ACL restored' | Out-Null
-  }
-  Fail "$healthUrl is not healthy after the restart; see $logDir\commons-api.err.log"
+  $rollback = $null
+  if ($b) { $rollback = { Write-Host 'restoring the old key ACL' -ForegroundColor Yellow; Restore-ServiceParamsKey $service $b } }
+  $r = Invoke-RestartVerifyRollback -Label 'private Parameters key' -Restart { Stop-Api; Say "starting $service (private Parameters key)"; & $nssm start $service | Out-Null } -Verify { $h = Wait-Healthy; if ($h) { Say "healthy: schemaVersion $($h.schemaVersion)" }; [bool]$h } -Rollback $rollback
+  if ($r.Ok) { return }
+  Fail "$healthUrl is not healthy after the restart$(if ($r.RolledBack) { "; old ACL restored from $b" }); see $logDir\commons-api.err.log"
 }
 
 function Invoke-RestoreKeyAcl([string]$file) {
