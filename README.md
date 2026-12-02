@@ -182,6 +182,23 @@ still works) prompts for the value, stores it in the service's `AppEnvironmentEx
 (keeping the other variables) and restarts. Every deploy keeps extra variables
 it does not manage and prints variable names only, never values.
 
+**The Parameters key is private.** NSSM keeps `AppEnvironmentExtra` in
+`HKLM\SYSTEM\CurrentControlSet\Services\commons-api\Parameters`, which by default
+inherits Read for `BUILTIN\Users` (every local account, unelevated processes and
+`NT SERVICE\*` accounts included). Every deploy path that installs or rewrites the
+service (deploy, `-SetSecret`, `-Rollback`) gives that key a protected DACL, SYSTEM and
+Administrators only (the service runs as LocalSystem), and fails loudly if it is still
+broadly readable (`scripts/service-acl.ps1`, tested in `test/service-acl.test.ts`).
+The first change saves the old ACL as SDDL (never the values) in `D:\backups\commons-api\`.
+
+```powershell
+npm.cmd run deploy -- -SecureKey                         # only the key: back up, restrict, restart, health check
+npm.cmd run deploy -- -RestoreKeyAcl <backup .sddl file>  # undo
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-key-acl.ps1   # after-check, no elevation needed
+```
+
+Never `reg export` that key as a backup: the export holds the secrets in plain text.
+
 **Check it:**
 
 ```powershell

@@ -27,6 +27,15 @@
   npm run deploy -- -Rollback          # put dist.prev back and restart
   npm run deploy -- -SetSecret COMMONS_NFC_BACKUP_TOKEN  # prompt for an allowlisted secret, keep it on the service, restart
   npm run deploy -- -SetProfilesToken  # the same as -SetSecret COMMONS_PROFILES_TOKEN
+  npm run deploy -- -SecureKey         # only make the Parameters key private (backup ACL first), restart, health check
+  npm run deploy -- -RestoreKeyAcl D:\backups\commons-api\commons-api-params-acl-<time>.sddl   # undo that, restart
+
+  The service's Parameters registry key holds AppEnvironmentExtra (secrets included).
+  Every path here that installs the service or rewrites its settings (deploy,
+  -SetSecret, -Rollback, -SecureKey) leaves that key private: SYSTEM and Administrators
+  only (scripts/service-acl.ps1), backing up the old ACL to -BackupDir the first time,
+  and fails loudly if it is still broadly readable. scripts/check-key-acl.ps1 is the
+  unelevated after-check.
 
   Every deploy keeps extra service variables it does not manage (such as
   COMMONS_PROFILES_TOKEN) and prints variable names only, never values.
@@ -37,6 +46,9 @@ param(
   [ValidateSet('COMMONS_PROFILES_TOKEN', 'COMMONS_NFC_BACKUP_TOKEN')]
   [string]$SetSecret,
   [switch]$Serve,
+  [switch]$SecureKey,
+  [string]$RestoreKeyAcl,
+  [string]$BackupDir = 'D:\backups\commons-api',
   [switch]$SkipVerify,
   [switch]$AllowDirty,
   [string]$Target = 'D:\services\commons-api'
@@ -55,6 +67,8 @@ $healthUrl = "http://127.0.0.1:$port/api/health"
 # nfc-controls hand-off files, shared with the public gateway (vekbui96/commons-public, D:\services\commons-public).
 $nfcSnapshot = 'D:\services\commons-public\snapshot\public-tags.json'
 $nfcPublicDb = 'D:\services\commons-public\data\public.db'
+
+. (Join-Path $PSScriptRoot 'service-acl.ps1')
 
 function PrevName([string]$f) { $f -replace '\.(json|txt)$', '.prev.$1' }
 function Say([string]$msg) { Write-Host "== $msg" -ForegroundColor Cyan }
@@ -129,6 +143,16 @@ function Install-Service {
     "COMMONS_NFC_SNAPSHOT_PATH=$nfcSnapshot", "COMMONS_NFC_PUBLIC_DB=$nfcPublicDb"
   )
   Set-ServiceEnv $managed
+  Protect-Key | Out-Null
+}
+
+function Protect-Key {
+  # Idempotent: SYSTEM + Administrators only (LocalSystem is the only account the service runs as).
+  try { $b = Protect-ServiceParamsKey -Service $service -BackupDir $BackupDir }
+  catch { Fail "Parameters key: $($_.Exception.Message)" }
+  if ($b) { Say "Parameters key made private; old ACL saved to $b (undo: -RestoreKeyAcl `"$b`")" }
+  else { Say 'Parameters key is private (SYSTEM, Administrators)' }
+  return $b
 }
 
 function Get-ServiceEnv {
@@ -163,6 +187,7 @@ function Set-Secret([string]$name) {
   if ($value) { $all += "$name=$value" }
   $value = $null
   Write-ServiceEnv $all
+  Protect-Key | Out-Null
   Stop-Api
   if (-not (Restart-Api "secret $name")) { Fail "$healthUrl is not healthy after the restart; see $logDir\commons-api.err.log" }
 }
@@ -207,11 +232,36 @@ function Invoke-Rollback {
     if (Test-Path $p) { Copy-Item $p (Join-Path $Target $f) -Force }
   }
   Sync-Dependencies
+  Protect-Key | Out-Null
   if (-not (Restart-Api 'rollback')) { Fail "rolled back, but $healthUrl is still not healthy; see $logDir\commons-api.err.log" }
   Say 'rolled back (the failed build is in dist.bad)'
 }
 
+function Invoke-SecureKey {
+  if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Fail "service $service is not installed; deploy first" }
+  $b = Protect-Key
+  Stop-Api
+  if (Restart-Api 'private Parameters key') { return }
+  if ($b) {
+    Write-Host 'health did not come up; restoring the old key ACL' -ForegroundColor Yellow
+    Restore-ServiceParamsKey $service $b
+    Stop-Api
+    Restart-Api 'key ACL restored' | Out-Null
+  }
+  Fail "$healthUrl is not healthy after the restart; see $logDir\commons-api.err.log"
+}
+
+function Invoke-RestoreKeyAcl([string]$file) {
+  if (-not (Test-Path -LiteralPath $file)) { Fail "no such backup: $file" }
+  Restore-ServiceParamsKey $service $file
+  Write-Host "WARNING: the Parameters key has the ACL from $file again; if that is the old inherited one, any local account can read the secrets" -ForegroundColor Yellow
+  Stop-Api
+  if (-not (Restart-Api 'key ACL restored')) { Fail "$healthUrl is not healthy after the restart; see $logDir\commons-api.err.log" }
+}
+
 if ($Rollback) { Invoke-Rollback; exit 0 }
+if ($SecureKey) { Invoke-SecureKey; exit 0 }
+if ($RestoreKeyAcl) { Invoke-RestoreKeyAcl $RestoreKeyAcl; exit 0 }
 if ($SetProfilesToken) { Set-Secret 'COMMONS_PROFILES_TOKEN'; exit 0 }
 if ($SetSecret) { Set-Secret $SetSecret; exit 0 }
 
