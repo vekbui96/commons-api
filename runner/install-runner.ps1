@@ -28,7 +28,8 @@
 #>
 param(
     [string]$Root = 'D:\services\resume-ai',
-    [string]$User = "$env:USERDOMAIN\$env:USERNAME",
+    # COMPUTERNAME, not USERDOMAIN: USERDOMAIN is empty over SSH. Ve's account is local to server-pc.
+    [string]$User = "$env:COMPUTERNAME\$env:USERNAME",
     [ValidateSet('S4U', 'Password')][string]$LogonType = 'S4U',
     [switch]$SelfTest,
     [switch]$BinOnly,

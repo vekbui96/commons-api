@@ -18,7 +18,8 @@
 #>
 param(
     [string]$DataDir = 'D:\services\commons-api\data',
-    [string]$ReadUser = "$env:USERDOMAIN\$env:USERNAME",
+    # COMPUTERNAME, not USERDOMAIN: USERDOMAIN is empty over SSH. Ve's account is local to server-pc.
+    [string]$ReadUser = "$env:COMPUTERNAME\$env:USERNAME",
     [string]$BackupDir = 'D:\backups\commons-api',
     [switch]$Check,
     [string]$Restore = ''

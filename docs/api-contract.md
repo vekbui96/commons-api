@@ -107,20 +107,44 @@ repos: change it in both, in the same piece of work.
 
 ### `GET /api/health` (open)
 
-`200` when the database answers, `503` otherwise.
+`200` when the database answers, `503` otherwise. `Cache-Control: no-store`. The
+homelab standard health shape (`ok`, `app`, `version`, `checks`) plus the older
+Commons fields, which stay:
 
 ```json
 {
   "ok": true,
+  "app": "commons-api",
+  "version": "0.1.0+abc1234",
   "service": "commons",
   "db": "ok",
   "schemaVersion": 1,
-  "apps": ["<id>", "..."]
+  "apps": ["<id>", "..."],
+  "checks": {
+    "db": { "ok": true },
+    "identity": { "ok": true }
+  }
 }
 ```
 
-`db` is `"ok"` or `"error"`; `schemaVersion` is a number (or `null` on error);
-`apps` lists the ids of the app routers mounted.
+- `ok`: `true` only when every critical check passed (the status is `503` otherwise).
+- `version`: `<package version>+<commit>` for a deployed build, `"dev"` under tsx.
+- `checks.<name>`: `{ ok, detail? }`; `detail` is a short reason, present mostly on
+  failure. `db` is critical. `identity` (the owner login is known, so owner
+  routes can answer) is not critical: it can be `false` for a few seconds after a
+  start without making the API unhealthy. New checks may be added; readers ignore
+  names they don't know.
+- `db` is `"ok"` or `"error"`; `schemaVersion` is a number (or `null` on error);
+  `apps` lists the ids of the app routers mounted. Clients read `ok` (and may show
+  these); they must not require any other field.
+
+### Request IDs (every `/api` path)
+
+Every answer carries `X-Request-Id`. A request may send its own `X-Request-Id`
+(one value, 8-128 characters of `A-Z a-z 0-9 . _ : -`); a well-formed one is
+echoed and used in the API's logs, anything else is replaced with a generated
+UUID. Quote it when reporting a problem. It is never needed and never checked
+for access.
 
 ### `GET /api/session` (owner only)
 
@@ -439,7 +463,9 @@ jobs. `GET /jobs` hides archived jobs unless `archived=1` or `state=archived`.
 `versions` are the full lists, plus `input` (the stored newJob fields: `posting`, `resume`,
 `keywords`, `coverage`, `draft`), `notes: string[]` (the analyse run's notes), `pending`
 (`null`, or `{ phase: "rewrite"|"revise"|"redo", feedback, questionRound: 0|1 }`: the rewrite
-request in progress) and `history: [{ at, from, to, note }]` (state changes; notes never hold text).
+request in progress) and `history: [{ at, from, to, note }]` (state changes; notes never hold text;
+`from` is `null` on the first entry, when the job was created, and a state otherwise; `note` is
+`""` when there is none).
 
 **question**:
 
@@ -493,6 +519,8 @@ it is left out and listed with reason `feedback_unconfirmed`.
   your feedback" when that is where it came from), and `role_changed` (`value` = employer,
   `sectionId: null`, `note` = the title/dates that no longer appear). Warnings never block.
 - `factsUsed` is a snapshot: editing or deleting a fact never changes a version.
+- `model` is never `null`: the model id the runner reported, or `"unknown"` when it reported
+  none. `feedback` is `null` for `rewrite` and for a `redo` without text.
 - Copy/download are client-side. Render every string as text, never HTML.
 
 **diff** (`GET /jobs/:id/diff?from=1&to=3`): `{ from, to, sections: [{ id, change:
@@ -505,14 +533,22 @@ order with removed sections last.
 { id: "f_…", topic, key, aliases: [], has, text, sourceJobId: string|null, sourceDate, createdAt, updatedAt }
 ```
 
-- A fact matches a question when the normalised keys are equal or the alias sets overlap
-  (normalised: lower case, trimmed, spaces collapsed, keeps `+ # .`).
+- `sourceJobId` is `null` for a fact added by hand. `sourceDate` is never `null`: an ISO
+  time, when the answer behind the fact was given (for a fact by hand, when it was added).
+
+- A fact matches a question when the normalised keys are equal or the alias sets overlap.
+  **Normalisation** (keys and aliases, wherever they are stored or compared): Unicode NFKC,
+  lower case, every run of characters other than letters, digits, `+`, `#`, `.` and space
+  becomes one space, then spaces are collapsed and trimmed. So hyphens, slashes and
+  underscores become spaces: `CI-CD`, `ci/cd` and `ci_cd` all become `ci cd` (and match each
+  other); `C++`, `C#` and `Node.js` keep their symbols (`c++`, `c#`, `node.js`). The stored
+  `key` and `aliases` are the normalised forms; `topic` keeps what was typed.
 - New jobs are pre-answered from matching facts; only facts matching the job's questions or
   keywords (≤ 40) go to a run. Facts count as evidence for the post-check.
 - `POST /facts`: a fact by hand (`sourceJobId: null`); a fact with the same key or an
   overlapping alias is `409 fact_conflict` with its `factId` (edit that one). `PATCH`: changing
-  the topic re-keys it (the old key becomes an alias; a clash with another fact's key is
-  `409 fact_conflict`).
+  the topic re-keys it (the old key becomes an alias); a clash with another fact's key is
+  `409 { "ok": false, "error": "fact_conflict", "field": "topic", "factId": "<the other fact>" }`.
 
 **status** (`GET /status`):
 
@@ -526,10 +562,17 @@ order with removed sections last.
   "active": { "jobId": "j_…", "phase": "rewrite", "since": "…" },
   "queued": 2,
   "waitReason": null,
-  "counts": { "queued": 2, "rewriting": 1, "ready": 4 },
+  "counts": { "queued": 2, "rewriting": 1, "ready": 4, "needs_answers": 1 },
+  "openQuestions": 3,
   "changeSeq": 41
 }
 ```
+
+- `openQuestions`: open questions summed over jobs in `needs_answers` (archived jobs never
+  count): what waits on Ve. `0` when nothing does. Use it for a badge; open the jobs list
+  (`?state=needs_answers`) for the detail.
+- `model` is `null` only when the budget is `hold`; `active` is `null` when no run is out;
+  `waitReason` is `null` when a run is out or nothing is queued.
 
 - `budget.verdict`: `normal` (Opus), `no-opus` or `unknown` (missing, invalid or stale budget
   file: Sonnet), `hold` (nothing runs; `model: null`).

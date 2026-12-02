@@ -665,6 +665,10 @@ export function createJobService(deps: ServiceDeps) {
         queued: queued.length,
         waitReason: run ? null : queued.length ? gate(at) : null,
         counts: store.countsByState(),
+        openQuestions: store
+          .listJobs({ archived: false })
+          .filter((j) => j.state === "needs_answers")
+          .reduce((n, j) => n + j.questions.filter((q) => q.status === "open").length, 0),
         changeSeq: kv.get<number>("changeSeq") ?? 0,
       };
     },
@@ -884,8 +888,8 @@ export function createJobService(deps: ServiceDeps) {
         next.topic = p.topic;
         const key = normalizeKey(p.topic);
         if (key !== fact.key) {
-          if (store.facts().some((f) => f.id !== id && f.key === key))
-            throw new ServiceError(409, "fact_conflict", { field: "topic" });
+          const clash = store.facts().find((f) => f.id !== id && f.key === key);
+          if (clash) throw new ServiceError(409, "fact_conflict", { field: "topic", factId: clash.id });
           next.aliases = [...new Set([...fact.aliases, fact.key])];
           next.key = key;
         }

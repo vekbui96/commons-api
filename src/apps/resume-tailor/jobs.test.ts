@@ -392,6 +392,10 @@ describe("resume-tailor jobs", () => {
     svc.create(jobs({}));
     svc.tick();
     expect(svc.status()).toMatchObject({ today: { runs: 1, cap: 1 }, waitReason: "daily_cap" });
+    const waiting = svc.list({ archived: false }).jobs.filter((j) => j.state === "needs_answers");
+    expect(waiting.length).toBeGreaterThan(0);
+    expect(svc.status().openQuestions).toBe(waiting.reduce((n, j) => n + j.openQuestions, 0));
+    expect(svc.status().openQuestions).toBeGreaterThan(0);
 
     rmSync(path.join(root, "bin", "run-job.ps1"));
     svc.tick();

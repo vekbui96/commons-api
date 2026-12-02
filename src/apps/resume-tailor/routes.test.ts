@@ -146,6 +146,20 @@ describe("resume-tailor routes", () => {
     expect(await (await call("PATCH", `/facts/${fact.id}`, { text: "EKS and GKE" })).json()).toMatchObject({
       fact: { text: "EKS and GKE" },
     });
+    // re-keying onto another fact's key names that fact; hyphens normalise to spaces
+    const other = (await (await call("POST", "/facts", { topic: "CI-CD", has: true })).json()) as {
+      fact: { id: string; key: string };
+    };
+    expect(other.fact.key).toBe("ci cd");
+    const clash = await call("PATCH", `/facts/${fact.id}`, { topic: "CI CD" });
+    expect(clash.status).toBe(409);
+    expect(await clash.json()).toEqual({
+      ok: false,
+      error: "fact_conflict",
+      field: "topic",
+      factId: other.fact.id,
+    });
+    expect((await call("DELETE", `/facts/${other.fact.id}`)).status).toBe(200);
     expect((await call("DELETE", `/facts/${fact.id}`)).status).toBe(200);
     expect(await (await call("GET", "/facts")).json()).toEqual({ ok: true, facts: [] });
 
