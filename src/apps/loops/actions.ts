@@ -15,6 +15,7 @@ export const ACTIONS = [
   "answer",
   "continue",
   "rollback",
+  "hold",
 ] as const;
 export type InboxAction = (typeof ACTIONS)[number];
 /** Only these ever carry Ve's text (an issue comment). */

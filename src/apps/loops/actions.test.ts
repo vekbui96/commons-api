@@ -39,6 +39,17 @@ const VIEW = {
         { action: "approve-note", label: "Approve with note", needsText: true },
       ],
     },
+    {
+      id: "inb_autoapprove01",
+      kind: "review",
+      autoApproveAt: "2026-12-04T10:00:00-08:00",
+      options: [
+        { action: "hold", label: "Hold", needsText: false },
+        { action: "approve", label: "Approve now", needsText: false },
+        { action: "approve-note", label: "Approve with note", needsText: true },
+        { action: "close", label: "Close", needsText: false },
+      ],
+    },
   ],
 };
 
@@ -137,6 +148,34 @@ describe("POST /api/apps/loops/actions", () => {
     const { requestId } = (await res.json()) as { requestId: string };
     const record = JSON.parse(readFileSync(path.join(requests, `${requestId}.json`), "utf8"));
     expect(record.text).toBe("Ship it\nbut carefully\t!");
+  });
+
+  it("accepts hold on an item that offers it, with no text", async () => {
+    const { post, requests } = await setup();
+    const res = await post({ inboxId: "inb_autoapprove01", action: "hold" });
+    expect(res.status).toBe(202);
+    const { requestId } = (await res.json()) as { requestId: string };
+    const record = JSON.parse(readFileSync(path.join(requests, `${requestId}.json`), "utf8"));
+    expect(record).toEqual({
+      id: requestId,
+      inboxId: "inb_autoapprove01",
+      action: "hold",
+      at: new Date(T0).toISOString(),
+      by: "owner@example.test",
+    });
+  });
+
+  it("refuses hold where it is not offered, and hold with text", async () => {
+    const { dir, post, files } = await setup();
+    await expectError(await post({ inboxId: INBOX_ID, action: "hold" }), 409, "not_offered", dir);
+    await expectError(await post({ inboxId: "inb_review0001", action: "hold" }), 409, "not_offered", dir);
+    await expectError(
+      await post({ inboxId: "inb_autoapprove01", action: "hold", text: "wait" }),
+      400,
+      "text_not_allowed",
+      dir,
+    );
+    expect(files()).toEqual([]);
   });
 
   it("requires X-Commons-Action: 1 and writes nothing without it", async () => {

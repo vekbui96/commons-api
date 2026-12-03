@@ -90,6 +90,34 @@ describe("GET /api/apps/loops/view", () => {
     expect(await res.json()).toEqual({ ...VALID, stale: false });
   });
 
+  it("passes through autoApproveAt and approval (additive 2026-12-03) unchanged", async () => {
+    const { file, get } = await setup(T0 + 60_000);
+    const view = {
+      ...VALID,
+      loops: [
+        {
+          ...VALID.loops[0],
+          current: { runId: "20261203-071353", mode: "build", issue: 93, step: "ci", approval: "auto" },
+        },
+      ],
+      recent: [
+        { loop: "portfolio", runId: "r1", issue: 93, outcome: "deployed", approval: "auto" },
+        { loop: "cardlens", runId: "r2", issue: 385, outcome: "killed at step ci", approval: "via-policy" },
+        { loop: "cardlens", runId: "r3", issue: 12, outcome: "proposed", approval: null },
+      ],
+      inbox: [
+        {
+          id: "inb_autoapprove01",
+          kind: "review",
+          autoApproveAt: "2026-12-04T10:00:00-08:00",
+          options: [{ action: "hold", label: "Hold", needsText: false }],
+        },
+      ],
+    };
+    writeFileSync(file, JSON.stringify(view));
+    expect(await (await get()).json()).toEqual({ ...view, stale: false });
+  });
+
   it("flags stale when generatedAt is older than 10 minutes", async () => {
     const { file, get, clock } = await setup(T0 + STALE_MS);
     writeFileSync(file, JSON.stringify(VALID));

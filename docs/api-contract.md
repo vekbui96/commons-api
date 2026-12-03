@@ -241,19 +241,29 @@ the server architecture plan's `work-view-contract.md`; the API checks only
     createdAt, startedAt, endedAt, notBefore, wouldStart }] },
   loops: [{ name, repo, task, state: "idle"|"running"|"disabled", needsVe,
     current: null | { runId, mode, issue, title, url, step,
-      steps: [{ name, state: "done"|"active"|"todo"|"skipped"|"failed", at }], startedAt },
+      steps: [{ name, state: "done"|"active"|"todo"|"skipped"|"failed", at }], startedAt,
+      approval? },  // optional: "ve"|"auto"|"via-policy"|"via-spec"|"via-request"|null
     lastRun: { runId, result: "OK"|"FAILED"|"NOTHING-TO-DO", endedAt, costUsd },
     proposals: { awaitingReview, cap, approvedBuildable, failed },
     alerts: [{ level: "warn"|"bad", text, url? }] }],
   recent: [{ loop, runId, issue, title, url, outcome: "deployed"|"failed"|"rolled-back"|"skipped"|"proposed",
-    startedAt, endedAt, durationSec, costUsd, model }],
+    startedAt, endedAt, durationSec, costUsd, model, approval? }],  // outcome may also be free text,
+                                                // e.g. "killed at step <X>"; approval as in loops[].current
   events: [{ ts, source, type, repo, issue, detail }],
   inbox: [{ id: "inb_...", kind: "failed"|"review"|"input"|"deploy-uncertain", loop, repo, issue,
     title, url, question, since, blocking: "nothing"|"this loop's deploys",
-    options: [{ action, label, needsText }] }],   // optional; parked jobs (status "parked") leave the queue
+    options: [{ action, label, needsText }],
+    autoApproveAt? }],   // optional; parked jobs (status "parked") leave the queue
   stale            // added by the API
 }
 ```
+
+Additive fields (2026-12-03; older clients ignore them, and the API passes them
+through unchanged): `autoApproveAt` (ISO, local offset) only on a review item
+the ops hub will auto-approve at that time unless Ve holds it (offered first:
+`hold` "Hold"); `approval` on `loops[].current` and `recent[]` rows, where
+`auto` = approved by the ops hub after its 24 h veto window and `ve` = Ve's own
+`approved` label.
 
 ### `loops`: inbox actions, `POST /api/apps/loops/actions` (owner only)
 
@@ -273,7 +283,8 @@ default `D:\hub\state\inbox-requests`) and never acts on GitHub itself.
 
   - `inboxId`: `^inb_[A-Za-z0-9_-]{6,64}$`.
   - `action`: one of `retry`, `close`, `approve`, `approve-note`, `answer`,
-    `continue`, `rollback`.
+    `continue`, `rollback`, `hold`. `hold` (no text) asks the hub to add
+    `loop:hold` to the issue: a veto on its auto-approval.
   - `text`: a string, only for `approve-note` and `answer`; required (not
     blank) when the offered option has `needsText: true`. Control characters
     (except tab and newline; CR/CRLF become LF) and bidi overrides are
