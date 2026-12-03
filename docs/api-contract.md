@@ -202,6 +202,56 @@ only the top level: `schema === 1`, `nodes` and `edges` arrays):
 }
 ```
 
+### `loops`: `GET /api/apps/loops/view` (owner only)
+
+The private "Loops & queue" page: innovation loops, the work queue, budget and
+recent outcomes. The ops hub writes the work view to a file on server-pc
+(`COMMONS_WORK_VIEW_PATH`, default `D:\hub\state\work-view.json`); the API
+returns it read-only, never writing it, and no request input changes which
+file is read. **Private only**: never on public Commons.
+
+- `200`, `Content-Type: application/json`, `Cache-Control: no-store`: the
+  work view (schema v1, below) with one field added by the API:
+  `stale: boolean`, `true` when `generatedAt` (or, if that is missing or not
+  a date, the file's modification time) is more than 10 minutes old. Keys that
+  look like secrets (`*token`, `*secret*`, `*passw*`, `*api_key*`,
+  `*private_key*`, `*authorization*`, `*cookie*`, `*credential*`, any case,
+  at any depth) are dropped; plural counts such as `inputTokens` are kept.
+- `200 { "schema": 1, "missing": true }`: the hub has not written the file yet.
+- Errors (also `Cache-Control: no-store`; never a file path or file system
+  message):
+
+  | Status | Body                                         | When                                                      |
+  | ------ | -------------------------------------------- | --------------------------------------------------------- |
+  | `503`  | `{ "ok": false, "error": "view_not_ready" }` | the file exists but cannot be read right now; retry later |
+  | `502`  | `{ "ok": false, "error": "view_invalid" }`   | not a JSON object, `schema` is not `1`, or over 1 MB      |
+
+  Identity errors (see Security) come first.
+
+Schema v1 (a shared contract between the hub and the front end, full detail in
+the server architecture plan's `work-view-contract.md`; the API checks only
+`schema === 1`):
+
+```
+{
+  schema: 1, generatedAt,
+  budget: { verdict: "normal"|"no-opus"|"hold", detail },
+  queue: { mode: "off"|"shadow"|"live", jobs: [{ id, kind, repo, issue, title, url, priority,
+    status: "queued"|"leased"|"running"|"done"|"failed"|"dead", attempts, reason,
+    createdAt, startedAt, endedAt, notBefore, wouldStart }] },
+  loops: [{ name, repo, task, state: "idle"|"running"|"disabled", needsVe,
+    current: null | { runId, mode, issue, title, url, step,
+      steps: [{ name, state: "done"|"active"|"todo"|"skipped"|"failed", at }], startedAt },
+    lastRun: { runId, result: "OK"|"FAILED"|"NOTHING-TO-DO", endedAt, costUsd },
+    proposals: { awaitingReview, cap, approvedBuildable, failed },
+    alerts: [{ level: "warn"|"bad", text, url? }] }],
+  recent: [{ loop, runId, issue, title, url, outcome: "deployed"|"failed"|"rolled-back"|"skipped"|"proposed",
+    startedAt, endedAt, durationSec, costUsd, model }],
+  events: [{ ts, source, type, repo, issue, detail }],
+  stale            // added by the API
+}
+```
+
 ### `profiles`: visitor profiles editor (owner only)
 
 The private editor for the visitor profiles the **public** site reads. Edits

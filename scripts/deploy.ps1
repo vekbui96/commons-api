@@ -137,7 +137,7 @@ function Install-Service {
   $managed = @(
     'NODE_ENV=production', "COMMONS_PORT=$port", 'COMMONS_HOST=127.0.0.1',
     "COMMONS_DB_PATH=$(Join-Path $Target 'data\commons.db')",
-    'COMMONS_ARCH_PATH=D:\hub\state\architecture.json',
+    'COMMONS_ARCH_PATH=D:\hub\state\architecture.json', 'COMMONS_WORK_VIEW_PATH=D:\hub\state\work-view.json',
     "COMMONS_NFC_SNAPSHOT_PATH=$nfcSnapshot", "COMMONS_NFC_PUBLIC_DB=$nfcPublicDb"
   )
   Protect-Key | Out-Null   # private before anything is written (nssm install creates it readable)
