@@ -1,5 +1,5 @@
 /** The homelab standards in commons-api: standard /api/health, X-Request-Id, JSON logs. */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createLogger } from "../vendor/node-kit/index.ts";
@@ -111,5 +111,32 @@ describe("request ids and logs", () => {
     expect(all).not.toContain(OWNER);
     expect(all).not.toContain("secret");
     expect(all).not.toContain(TOKEN);
+  });
+});
+
+describe("error bodies", () => {
+  it("answers a malformed JSON body with 400 bad_request and never logs or prints the body", async () => {
+    const { base, lines } = await boot();
+    const printed = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const secret = "private-header@example.test";
+      const res = await fetch(`${base}/api/apps/echo/note`, {
+        method: "PUT",
+        headers: {
+          ...OWNER_HEADERS,
+          Origin: "http://localhost:5173",
+          "X-Commons-Token": TOKEN,
+          "Content-Type": "application/json",
+        },
+        body: `{"email":"${secret}", oops`,
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request" });
+      await settle();
+      expect(JSON.stringify(lines)).not.toContain(secret);
+      expect(JSON.stringify(printed.mock.calls)).not.toContain(secret);
+    } finally {
+      printed.mockRestore();
+    }
   });
 });

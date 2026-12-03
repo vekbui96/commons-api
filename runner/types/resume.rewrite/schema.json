@@ -9,11 +9,89 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "heading", "lines"],
+        "required": ["id", "heading", "lines", "intro", "skills", "entries"],
         "properties": {
-          "id": { "type": "string" },
-          "heading": { "type": "string" },
-          "lines": { "type": "array", "items": { "type": "string" } }
+          "id": {
+            "type": "string"
+          },
+          "heading": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "intro": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["label", "items"],
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ref", "heading", "dates", "bullets", "groups"],
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "heading": {
+                  "type": "string"
+                },
+                "dates": {
+                  "type": "string"
+                },
+                "bullets": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "groups": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "bullets"],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "bullets": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -24,7 +102,9 @@
         "additionalProperties": false,
         "required": ["sectionId", "kind", "detail", "source"],
         "properties": {
-          "sectionId": { "type": "string" },
+          "sectionId": {
+            "type": "string"
+          },
           "kind": {
             "type": "string",
             "enum": [
@@ -37,8 +117,12 @@
               "feedback"
             ]
           },
-          "detail": { "type": "string" },
-          "source": { "type": "string" }
+          "detail": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
         }
       }
     },
@@ -48,7 +132,14 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["keyword", "sectionId"],
-        "properties": { "keyword": { "type": "string" }, "sectionId": { "type": "string" } }
+        "properties": {
+          "keyword": {
+            "type": "string"
+          },
+          "sectionId": {
+            "type": "string"
+          }
+        }
       }
     },
     "gapsRefused": {
@@ -58,7 +149,9 @@
         "additionalProperties": false,
         "required": ["requirement", "reason"],
         "properties": {
-          "requirement": { "type": "string" },
+          "requirement": {
+            "type": "string"
+          },
           "reason": {
             "type": "string",
             "enum": [
@@ -81,13 +174,26 @@
         "additionalProperties": false,
         "required": ["topic", "prompt", "why", "proposedAnswer"],
         "properties": {
-          "topic": { "type": "string" },
-          "prompt": { "type": "string" },
-          "why": { "type": "string" },
-          "proposedAnswer": { "type": "string" }
+          "topic": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          },
+          "proposedAnswer": {
+            "type": "string"
+          }
         }
       }
     },
-    "notes": { "type": "array", "items": { "type": "string" } }
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
   }
 }

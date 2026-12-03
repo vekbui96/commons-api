@@ -423,11 +423,43 @@ needs_answers`; retry in `failed`; delete in any state.
   "posting": "…30-15000 chars…",
   "resume": {
     "text": "…30-20000 chars…",
-    "roles": [{ "employer": "Acme", "title": "Engineer", "dates": "2021-2024" }]
+    "roles": [
+      { "id": "acme", "employer": "Acme", "title": "Engineer", "dates": "2021-2024", "groups": ["Platform"] }
+    ],
+    "projects": [{ "id": "widget-cli", "name": "Widget CLI", "dates": "2023", "groups": [] }],
+    "education": [
+      { "id": "state-u", "school": "State University", "degree": "BSc", "dates": "2017-2021", "groups": [] }
+    ],
+    "skills": [{ "label": "Languages", "items": ["TypeScript", "Go"] }],
+    "header": {
+      "name": "…",
+      "headline": "…",
+      "location": "…",
+      "email": "…",
+      "phone": "…",
+      "links": ["…"]
+    }
   },
   "keywords": { "matched": ["TypeScript"], "missing": ["Kubernetes"] },
   "coverage": { "score": 50 },
-  "draft": { "sections": [{ "id": "summary", "heading": "Summary", "lines": ["…"] }] },
+  "draft": {
+    "sections": [
+      { "id": "summary", "heading": "Summary", "lines": ["…"] },
+      {
+        "id": "experience",
+        "heading": "Experience",
+        "entries": [
+          {
+            "ref": "acme",
+            "heading": "Acme | Engineer",
+            "dates": "2021-2024",
+            "bullets": ["…"],
+            "groups": [{ "name": "Platform", "bullets": ["…"] }]
+          }
+        ]
+      }
+    ]
+  },
   "questions": [
     {
       "topic": "PostgreSQL",
@@ -440,14 +472,57 @@ needs_answers`; retry in `failed`; delete in any state.
 }
 ```
 
-- `company`, `title` optional (≤ 120). `roles` ≤ 30 (`employer` required, ≤ 200 each field).
-  Keywords ≤ 200 each list (≤ 80 chars). `coverage` any object ≤ 4000 chars of JSON.
-- `draft.sections`: 1-30, `id` `^[A-Za-z0-9_-]{1,40}$` unique, `heading` ≤ 120, ≤ 60 `lines`
-  of ≤ 600, ≤ 25000 chars in all.
+- `company`, `title` optional (≤ 120). Keywords ≤ 200 each list (≤ 80 chars). `coverage` any
+  object ≤ 4000 chars of JSON.
+- `resume` (only `text` is required; every other field is optional and defaults to empty):
+  - `roles` ≤ 30: `employer` required; `title`, `dates` ≤ 200; `groups`: the role's bullet group
+    names, verbatim (≤ 30, ≤ 120 each).
+  - `projects` ≤ 30: `name` required, `dates`, `groups`. `education` ≤ 20: `school` required,
+    `degree`, `dates`, `groups`. Field limits as for roles.
+  - `id` on roles, projects and education: `^[A-Za-z0-9_-]{1,40}$`, unique across all three, or
+    absent/`""`. It is what a draft or version entry's `ref` names.
+  - `skills` ≤ 40: `{ label (≤ 80), items: [≤ 60 of ≤ 120] }`.
+  - `header`: `name` ≤ 120, `headline` ≤ 200, `location` ≤ 120, `email` ≤ 200, `phone` ≤ 60,
+    `links` ≤ 10 of ≤ 300. **Private:** stored and returned in `detail.input`, counted as
+    evidence by the post-check, **never sent to the model** and never logged. Send contact details
+    here rather than as a draft section.
+- `draft.sections`: 1-30, `id` `^[A-Za-z0-9_-]{1,40}$` unique, `heading` ≤ 120, each section
+  plain or structured (below), ≤ 200 lines per section, ≤ 25000 chars in all (headings and
+  lines). There is no reason to split a long section: send Experience as one section.
 - `questions` (the keyword step's gap questions, ≤ 40): `topic` required (≤ 120); `key` is the
   keyword step's canonical key (default: the topic) and `aliases` its alias list (≤ 20): both
   are what makes saved facts alias-aware. `prompt` defaults to "Do you have experience with
   <topic>?". An `answer` here makes the question `answered`. The API numbers them `q1…`.
+
+**Structured sections** (in `draft.sections`, in `version.result.sections` and in `diff`):
+
+```
+plain:      { id, heading, lines: [] }
+structured: { id, heading, lines: [], kinds: [],
+              intro: [],                                   // lines before any entry: "- x" = bullet, else paragraph
+              skills: [{ label, items: [] }],
+              entries: [{ ref, heading, dates, bullets: [], groups: [{ name, bullets: [] }] }] }
+```
+
+- A client section is **structured when it has any of `intro`, `skills`, `entries`**; otherwise
+  plain (`lines`, ≤ 200 of ≤ 600: the original shape, unchanged). For a structured section the
+  API ignores any `lines`/`kinds` sent and builds them.
+- Limits: `intro` ≤ 60 of ≤ 600; `skills` as in `resume.skills`; `entries` ≤ 30: `ref` (`""` or an
+  id from `resume.roles`/`projects`/`education`, else `400` with `field`), `heading` ≤ 300, `dates`
+  ≤ 200, `bullets` ≤ 40 of ≤ 600 (a leading "- " or "•" is dropped), `groups` ≤ 12 (`name` ≤ 120
+  required, `bullets` as above).
+- **`lines` is always present.** For a structured section it is derived, in this order: each
+  `intro` line as is; each skills line as `"<label>: <items joined by ', '>"`; then per entry its
+  `heading`, its `dates` (when not empty), `"- <bullet>"` per bullet, then per group its `name`
+  and `"- <bullet>"` per bullet. `kinds` has one entry per line: `entry | dates | group | bullet |
+skills | paragraph`.
+- Responses carry `kinds`, `intro`, `skills` and `entries` together on structured sections only.
+  Plain sections (including every job and version made before this change) have just
+  `{ id, heading, lines }`: treat a missing `kinds` as "not structured" and fall back to `lines`.
+- The model gets each section in the shape it was given (structured ones without `lines`/`kinds`)
+  and is told to return it in the same shape: entry `ref`, `heading`, `dates` and group names
+  copied exactly and kept in order, "- " bullets kept. A plain-text job (plain sections) gets
+  plain sections back.
 
 **summary** (list items, and the `POST /jobs` answer):
 
@@ -503,7 +578,7 @@ it is left out and listed with reason `feedback_unconfirmed`.
 ```
 { n, kind: "rewrite"|"revise"|"redo", feedback: { text, sections } | null, model, runId, createdAt,
   result: {
-    sections: [{ id, heading, lines: [] }],
+    sections: [section],                                     // plain or structured, see "Structured sections"
     changes: [{ sectionId, kind, detail, source }],          // source: resume | answer:<qid> | fact:<id> | feedback
     keywordsUsed: [{ keyword, sectionId }],
     gapsRefused: [{ requirement, reason }],                  // not_in_resume|unconfirmed|skipped|declined|would_need_invention|feedback_unconfirmed
@@ -517,7 +592,13 @@ it is left out and listed with reason `feedback_unconfirmed`.
   `unverified_email`, `unverified_url`, `unverified_phone` (a value not in the resume, the
   confirmed answers or the facts the run had; `note` says "only in the posting" or "only in
   your feedback" when that is where it came from), and `role_changed` (`value` = employer,
-  `sectionId: null`, `note` = the title/dates that no longer appear). Warnings never block.
+  `sectionId: null`, `note` = the title/dates that no longer appear; not raised for a role a
+  structured entry references, which gets `entry_changed` instead). Structured sections add
+  `entry_changed` (`value` = employer, project name or school, `sectionId`, `note` = what changed:
+  `heading: <lost part>`, `dates: <original dates or none>`, `group: <name not in the resume>`,
+  joined by `; `) and `entry_unknown` (`value` = the entry heading, `note` = "not in the resume":
+  its `ref` names no resume entry and its heading names no known employer, project or school).
+  Warnings never block.
 - `factsUsed` is a snapshot: editing or deleting a fact never changes a version.
 - `model` is never `null`: the model id the runner reported, or `"unknown"` when it reported
   none. `feedback` is `null` for `rewrite` and for a `redo` without text.
@@ -610,3 +691,7 @@ timings only, never text.
 
 Every error body is JSON: `{ "error": "<code>" }`, with the codes above. App
 endpoints may add `"ok": false` (the `server-map` errors do).
+
+- A body that is not valid JSON, under `/api/apps/`: `400 { "error": "bad_request" }`; a body over
+  1 MB: `413 { "error": "input_too_large" }`; an unexpected failure: `500 { "error": "internal_error" }`.
+  None of these logs or echoes any part of the request body.

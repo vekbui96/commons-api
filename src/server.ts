@@ -1,4 +1,4 @@
-import express, { type Express, type RequestHandler } from "express";
+import express, { type ErrorRequestHandler, type Express, type RequestHandler } from "express";
 import type { DatabaseSync } from "node:sqlite";
 import { schemaVersion } from "./core/db";
 import { createKv } from "./core/kv";
@@ -97,6 +97,24 @@ export function createServer({
   server.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found" });
   });
+
+  // Errors: never Express's default handler, which prints err.stack, and a JSON parse error's
+  // message quotes part of the request body (private resume data). Log the error's name only.
+  const onError: ErrorRequestHandler = (err: unknown, _req, res, next) => {
+    if (res.headersSent) return next(err);
+    const type = (err as { type?: unknown } | null)?.type;
+    if (type === "entity.parse.failed") {
+      res.status(400).json({ error: "bad_request" });
+      return;
+    }
+    if (type === "entity.too.large") {
+      res.status(413).json({ error: "input_too_large" });
+      return;
+    }
+    log.error("unhandled error", { error: err instanceof Error ? err.name : "unknown" });
+    res.status(500).json({ error: "internal_error" });
+  };
+  server.use(onError);
 
   return server;
 }

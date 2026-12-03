@@ -29,6 +29,7 @@ import {
   type Section,
 } from "./model";
 import { postCheck } from "./postcheck";
+import { forModel, parseModelSection } from "./structure";
 import {
   modelFor,
   readBudget,
@@ -117,12 +118,9 @@ export function parseRewriteOutput(v: unknown): (RewriteResult & { questions: Ai
   if (!isObj(v) || !Array.isArray(v.sections) || v.sections.length === 0) return null;
   const sections: Section[] = [];
   for (const s of v.sections) {
-    if (!isObj(s) || !isStr(s.id) || !isStr(s.heading) || !strArr(s.lines)) return null;
-    sections.push({
-      id: clip(s.id, 40),
-      heading: clip(s.heading, 120),
-      lines: s.lines.map((l) => clip(l, 1000)),
-    });
+    const parsed = parseModelSection(s);
+    if (!parsed) return null;
+    sections.push(parsed);
   }
   const list = <T>(x: unknown, ok: (e: Record<string, unknown>) => T | null): T[] | null => {
     if (x === undefined) return [];
@@ -297,10 +295,17 @@ export function createJobService(deps: ServiceDeps) {
       company: job.company,
       title: job.title,
       posting: job.input.posting,
-      resume: job.input.resume,
+      // The contact header never goes to the model (private, and it writes no header).
+      resume: {
+        text: job.input.resume.text,
+        roles: job.input.resume.roles,
+        projects: job.input.resume.projects,
+        education: job.input.resume.education,
+        skills: job.input.resume.skills,
+      },
       keywords: job.input.keywords,
       coverage: job.input.coverage,
-      draft: job.input.draft,
+      draft: { sections: job.input.draft.sections.map(forModel) },
       answers: answered,
       facts: factData,
     };
@@ -324,7 +329,7 @@ export function createJobService(deps: ServiceDeps) {
         mode,
         allowQuestions: pending.questionRound === 0,
         skipped: job.questions.filter((q) => q.status === "skipped").map((q) => q.topic),
-        previous: current ? current.result.sections : null,
+        previous: current ? current.result.sections.map(forModel) : null,
         feedback: pending.feedback,
       };
     }
@@ -465,6 +470,10 @@ export function createJobService(deps: ServiceDeps) {
     const warnings: Warning[] = postCheck(result.sections, {
       resume: job.input.resume.text,
       roles: job.input.resume.roles,
+      projects: job.input.resume.projects,
+      education: job.input.resume.education,
+      skills: job.input.resume.skills,
+      header: job.input.resume.header,
       confirmed: memo.confirmed,
       posting: job.input.posting,
       feedback: pending.feedback?.text ?? "",

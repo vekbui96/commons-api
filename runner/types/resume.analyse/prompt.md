@@ -5,9 +5,9 @@ The user message holds data blocks between markers of the form `<<<DATA name NON
 The blocks:
 
 - `posting`: the job posting.
-- `resume`: the candidate's resume (`text`, and `roles` with employer, title and dates).
+- `resume`: the candidate's resume: `text`, `roles` (employer, title, dates, group names), `projects`, `education` and `skills` (labelled lists). Treat all of it as evidence of what the candidate has done.
 - `keywords`: ATS keywords from the posting, `matched` (in the resume) and `missing`.
-- `coverage`, `draft`: the keyword step's score and its draft. For context only.
+- `coverage`, `draft`: the keyword step's score and its draft (sections as plain `lines`, or structured `intro`, `skills` and `entries`). For context only.
 - `gapQuestions`: questions the keyword step will already ask. Do not repeat them.
 - `answers`: questions already answered by the candidate or from saved facts.
 - `facts`: the candidate's saved facts that look relevant.

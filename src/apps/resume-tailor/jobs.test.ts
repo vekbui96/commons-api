@@ -17,6 +17,7 @@ import { parseCreateBody, type NewJob } from "./model";
 import { sampleJob } from "./model.test";
 import { createRunnerFiles, type RunFile } from "./runnerFiles";
 import { createStore, migrateApp } from "./store";
+import { structuredResume } from "./structure.test";
 
 function memoryKv(db: DatabaseSync): AppKv {
   db.exec("CREATE TABLE IF NOT EXISTS app_kv (app_id TEXT, key TEXT, value TEXT, PRIMARY KEY (app_id, key))");
@@ -35,6 +36,7 @@ let starts: number;
 let svc: JobService;
 let store: ReturnType<typeof createStore>;
 let budgetPath: string;
+let logs: string[];
 
 const setBudget = (verdict: string) =>
   writeFileSync(
@@ -51,6 +53,7 @@ beforeEach(() => {
   clock = new Date("2026-12-02T12:00:00.000Z");
   setBudget("normal");
   starts = 0;
+  logs = [];
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
   const kv = memoryKv(db);
@@ -63,7 +66,7 @@ beforeEach(() => {
     budgetPath,
     startTask: () => void starts++,
     now: () => clock,
-    log: () => {},
+    log: (m) => void logs.push(m),
   });
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -470,5 +473,74 @@ describe("resume-tailor jobs", () => {
     expect(store.versions(a!.id)).toEqual([]);
     svc.remove(b!.id);
     expect(() => svc.get(b!.id)).toThrow("not_found");
+  });
+
+  it("sends structured sections to the model without the header, and keeps the version structured", () => {
+    const resume = structuredResume();
+    const exp = {
+      id: "experience",
+      heading: "Experience",
+      entries: [
+        {
+          ref: "acme",
+          heading: "Acme Corp | Software Engineer",
+          dates: "2021-2024",
+          bullets: ["Built Node.js services used by 3 teams"],
+          groups: [{ name: "Platform", bullets: ["Ran the build"] }],
+        },
+      ],
+    };
+    const [a] = svc.create(jobs({ questions: [], resume, draft: { sections: [exp] } }));
+    svc.tick();
+    const analyse = answerRun(analysed());
+    const sent = JSON.stringify(analyse.input);
+    for (const v of [
+      resume.header.email,
+      resume.header.phone,
+      resume.header.headline,
+      resume.header.links[0]!,
+    ])
+      expect(sent).not.toContain(v);
+    expect(analyse.input.draft).toEqual({ sections: [{ ...exp, intro: [], skills: [] }] });
+    expect((analyse.input.resume as { roles: unknown[] }).roles[0]).toMatchObject({
+      id: "acme",
+      groups: ["Platform"],
+    });
+    svc.tick();
+    const rewrite = claim();
+    expect(JSON.stringify(rewrite.input)).not.toContain(resume.header.email);
+    writeFileSync(
+      path.join(root, "out", `${rewrite.runId}.json`),
+      JSON.stringify({
+        version: 1,
+        runId: rewrite.runId,
+        jobId: rewrite.jobId,
+        phase: "rewrite",
+        outcome: "ok",
+        started: true,
+        model: "claude-opus-5-5",
+        durationMs: 5,
+        turns: 2,
+        usage: {},
+        output: rewritten([], { sections: [{ ...exp, lines: [], intro: [], skills: [] }] }),
+      }),
+    );
+    svc.tick();
+    const job = svc.get(a!.id);
+    expect(job.state).toBe("ready");
+    const section = job.versions[0]!.result.sections[0]!;
+    expect(section.kinds).toEqual(["entry", "dates", "bullet", "group", "bullet"]);
+    expect(section.lines[0]).toBe("Acme Corp | Software Engineer");
+    expect(job.versions[0]!.warnings).toEqual([]);
+    expect(job.input.resume.header).toEqual(resume.header);
+    // a revise gets the current version in the model's structured view
+    svc.revise(a!.id, "revise", { text: "shorter", sections: ["experience"] });
+    svc.tick();
+    const revise = claim();
+    expect((revise.input.previous as unknown[])[0]).toEqual({ ...exp, intro: [], skills: [] });
+    const all = logs.join(" | ");
+    for (const v of [resume.header.email, resume.header.phone, resume.header.name, resume.text])
+      expect(all).not.toContain(v);
+    expect(logs.length).toBeGreaterThan(0);
   });
 });

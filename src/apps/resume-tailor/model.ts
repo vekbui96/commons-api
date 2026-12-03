@@ -3,6 +3,11 @@
  * jobs. Pure: no database, no files. Contract: docs/api-contract.md, "App: resume-tailor".
  */
 import { randomBytes } from "node:crypto";
+import { arr, InputError, isObj, str, strList } from "./input";
+import { parseClientSection, STRUCT_LIMITS, type Section, type SkillLine } from "./structure";
+
+export { cleanText } from "./input";
+export type { Entry, EntryGroup, LineKind, Section, SkillLine } from "./structure";
 
 export type JobState =
   | "queued"
@@ -30,19 +35,48 @@ export type RunPhase = "analyse" | "rewrite";
 export type QuestionOrigin = "keyword" | "analyse" | "rewrite" | "feedback";
 export type QuestionStatus = "open" | "answered" | "skipped" | "context";
 
-export interface Section {
-  id: string;
-  heading: string;
-  lines: string[];
-}
 export interface Role {
+  /** Entry id ("" when the client sent none); `entries[].ref` names it. */
+  id: string;
   employer: string;
   title: string;
   dates: string;
+  /** The role's bullet group names, verbatim. */
+  groups: string[];
+}
+export interface Project {
+  id: string;
+  name: string;
+  dates: string;
+  groups: string[];
+}
+export interface Education {
+  id: string;
+  school: string;
+  degree: string;
+  dates: string;
+  groups: string[];
+}
+/** Contact header. Private: stored and returned, never sent to the model, never logged. */
+export interface ResumeHeader {
+  name: string;
+  headline: string;
+  location: string;
+  email: string;
+  phone: string;
+  links: string[];
+}
+export interface ResumeInput {
+  text: string;
+  roles: Role[];
+  projects: Project[];
+  education: Education[];
+  skills: SkillLine[];
+  header: ResumeHeader;
 }
 export interface JobInput {
   posting: string;
-  resume: { text: string; roles: Role[] };
+  resume: ResumeInput;
   keywords: { matched: string[]; missing: string[] };
   coverage: Record<string, unknown>;
   draft: { sections: Section[] };
@@ -113,7 +147,11 @@ export const LIMITS = {
   keyword: 80,
   coverageJson: 4000,
   sections: 30,
-  sectionLines: 60,
+  sectionLines: STRUCT_LIMITS.sectionLines,
+  projects: 30,
+  education: 20,
+  links: 10,
+  link: 300,
   line: 600,
   heading: 120,
   draftChars: 25000,
@@ -131,49 +169,10 @@ export const DEFAULT_MAX_REVISIONS = 5;
 export type Invalid = { ok: false; status: 400 | 413; error: string; field?: string; max?: number };
 export type Parsed<T> = { ok: true; value: T } | Invalid;
 
-class InputError extends Error {
-  constructor(
-    readonly status: 400 | 413,
-    readonly code: string,
-    readonly field?: string,
-    readonly max?: number,
-  ) {
-    super(code);
-  }
-}
-
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
-/** Removes control characters except tab and newline; normalises line ends. */
-export function cleanText(s: string): string {
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
-}
-
-function str(v: unknown, field: string, max: number, { min = 0, optional = false } = {}): string {
-  if (v === undefined || v === null) {
-    if (optional) return "";
-    throw new InputError(400, "bad_request", field);
-  }
-  if (typeof v !== "string") throw new InputError(400, "bad_request", field);
-  const s = cleanText(v).trim();
-  if (s.length > max) throw new InputError(413, "input_too_large", field, max);
-  if (s.length < min) throw new InputError(400, "bad_request", field);
-  return s;
-}
-
-function strList(v: unknown, field: string, maxItems: number, maxLen: number): string[] {
-  if (v === undefined) return [];
-  if (!Array.isArray(v)) throw new InputError(400, "bad_request", field);
-  if (v.length > maxItems) throw new InputError(413, "input_too_large", field, maxItems);
-  return v.map((x, i) => str(x, `${field}[${i}]`, maxLen, { min: 1 }));
-}
-
 const SECTION_ID = /^[A-Za-z0-9_-]{1,40}$/;
 const QUESTION_ID = /^[A-Za-z0-9_-]{1,40}$/;
 
-function sections(v: unknown, field: string): Section[] {
+function sections(v: unknown, field: string, refs: ReadonlySet<string>): Section[] {
   if (!Array.isArray(v) || v.length === 0) throw new InputError(400, "bad_request", field);
   if (v.length > LIMITS.sections) throw new InputError(413, "input_too_large", field, LIMITS.sections);
   const seen = new Set<string>();
@@ -184,12 +183,117 @@ function sections(v: unknown, field: string): Section[] {
     if (!SECTION_ID.test(id) || seen.has(id)) throw new InputError(400, "bad_request", `${field}[${i}].id`);
     seen.add(id);
     const heading = str(s.heading, `${field}[${i}].heading`, LIMITS.heading, { optional: true });
-    const lines = strList(s.lines, `${field}[${i}].lines`, LIMITS.sectionLines, LIMITS.line);
-    total += heading.length + lines.reduce((n, l) => n + l.length, 0);
-    return { id, heading, lines };
+    const section = parseClientSection(s, id, heading, `${field}[${i}]`, refs);
+    total += heading.length + section.lines.reduce((n, l) => n + l.length, 0);
+    return section;
   });
   if (total > LIMITS.draftChars) throw new InputError(413, "input_too_large", field, LIMITS.draftChars);
   return out;
+}
+
+const EMPTY_HEADER: ResumeHeader = { name: "", headline: "", location: "", email: "", phone: "", links: [] };
+
+/** Fills the fields added after the first release, so jobs stored before them read like new ones. */
+export function withInputDefaults(input: JobInput): JobInput {
+  const r = (input.resume ?? {}) as Partial<ResumeInput>;
+  const groups = (g: unknown) => (Array.isArray(g) ? (g as string[]) : []);
+  return {
+    ...input,
+    resume: {
+      text: r.text ?? "",
+      roles: (r.roles ?? []).map((x) => ({ ...x, id: x.id ?? "", groups: groups(x.groups) })),
+      projects: r.projects ?? [],
+      education: r.education ?? [],
+      skills: r.skills ?? [],
+      header: { ...EMPTY_HEADER, ...(r.header ?? {}) },
+    },
+  };
+}
+
+function entryId(v: unknown, field: string, ids: Set<string>): string {
+  const id = str(v, field, 40, { optional: true });
+  if (!id) return "";
+  if (!SECTION_ID.test(id) || ids.has(id)) throw new InputError(400, "bad_request", field);
+  ids.add(id);
+  return id;
+}
+
+function resumeInput(resume: Record<string, unknown>, field: string): ResumeInput {
+  const ids = new Set<string>();
+  const f = (x: unknown, i: number, name: string) => {
+    if (!isObj(x)) throw new InputError(400, "bad_request", `${field}.${name}[${i}]`);
+    return x;
+  };
+  const groupNames = (v: unknown, at: string) => strList(v, at, LIMITS.roles, STRUCT_LIMITS.groupName);
+  const roles = arr(resume.roles, `${field}.roles`, LIMITS.roles).map((x, i): Role => {
+    const r = f(x, i, "roles");
+    const at = `${field}.roles[${i}]`;
+    return {
+      id: entryId(r.id, `${at}.id`, ids),
+      employer: str(r.employer, `${at}.employer`, LIMITS.roleField, { min: 1 }),
+      title: str(r.title, `${at}.title`, LIMITS.roleField, { optional: true }),
+      dates: str(r.dates, `${at}.dates`, LIMITS.roleField, { optional: true }),
+      groups: groupNames(r.groups, `${at}.groups`),
+    };
+  });
+  const projects = arr(resume.projects, `${field}.projects`, LIMITS.projects).map((x, i): Project => {
+    const r = f(x, i, "projects");
+    const at = `${field}.projects[${i}]`;
+    return {
+      id: entryId(r.id, `${at}.id`, ids),
+      name: str(r.name, `${at}.name`, LIMITS.roleField, { min: 1 }),
+      dates: str(r.dates, `${at}.dates`, LIMITS.roleField, { optional: true }),
+      groups: groupNames(r.groups, `${at}.groups`),
+    };
+  });
+  const education = arr(resume.education, `${field}.education`, LIMITS.education).map((x, i): Education => {
+    const r = f(x, i, "education");
+    const at = `${field}.education[${i}]`;
+    return {
+      id: entryId(r.id, `${at}.id`, ids),
+      school: str(r.school, `${at}.school`, LIMITS.roleField, { min: 1 }),
+      degree: str(r.degree, `${at}.degree`, LIMITS.roleField, { optional: true }),
+      dates: str(r.dates, `${at}.dates`, LIMITS.roleField, { optional: true }),
+      groups: groupNames(r.groups, `${at}.groups`),
+    };
+  });
+  const skills = arr(resume.skills, `${field}.skills`, STRUCT_LIMITS.skills).map((x, i): SkillLine => {
+    const r = f(x, i, "skills");
+    const at = `${field}.skills[${i}]`;
+    return {
+      label: str(r.label, `${at}.label`, STRUCT_LIMITS.skillLabel, { min: 1 }),
+      items: strList(r.items, `${at}.items`, STRUCT_LIMITS.skillItems, STRUCT_LIMITS.skillItem),
+    };
+  });
+  let header = EMPTY_HEADER;
+  if (resume.header !== undefined && resume.header !== null) {
+    const h = resume.header;
+    const at = `${field}.header`;
+    if (!isObj(h)) throw new InputError(400, "bad_request", at);
+    header = {
+      name: str(h.name, `${at}.name`, 120, { optional: true }),
+      headline: str(h.headline, `${at}.headline`, 200, { optional: true }),
+      location: str(h.location, `${at}.location`, 120, { optional: true }),
+      email: str(h.email, `${at}.email`, 200, { optional: true }),
+      phone: str(h.phone, `${at}.phone`, 60, { optional: true }),
+      links: strList(h.links, `${at}.links`, LIMITS.links, LIMITS.link),
+    };
+  }
+  return {
+    text: str(resume.text, `${field}.text`, LIMITS.resume, { min: LIMITS.resumeMin }),
+    roles,
+    projects,
+    education,
+    skills,
+    header,
+  };
+}
+
+/** The resume entry ids (roles, projects, education) that draft entries may reference. */
+export function entryRefs(resume: ResumeInput): Set<string> {
+  return new Set(
+    [...resume.roles, ...resume.projects, ...resume.education].map((e) => e.id).filter((id) => id),
+  );
 }
 
 /** Lowercase, trimmed, collapsed whitespace; keeps letters, digits, + # . and spaces. */
@@ -228,21 +332,7 @@ function newJob(v: unknown, field: string): NewJob {
   if (!isObj(v)) throw new InputError(400, "bad_request", field);
   const resume = v.resume;
   if (!isObj(resume)) throw new InputError(400, "bad_request", `${field}.resume`);
-  let roles: Role[] = [];
-  if (resume.roles !== undefined) {
-    if (!Array.isArray(resume.roles)) throw new InputError(400, "bad_request", `${field}.resume.roles`);
-    if (resume.roles.length > LIMITS.roles)
-      throw new InputError(413, "input_too_large", `${field}.resume.roles`, LIMITS.roles);
-    roles = resume.roles.map((r, i) => {
-      const f = `${field}.resume.roles[${i}]`;
-      if (!isObj(r)) throw new InputError(400, "bad_request", f);
-      return {
-        employer: str(r.employer, `${f}.employer`, LIMITS.roleField, { min: 1 }),
-        title: str(r.title, `${f}.title`, LIMITS.roleField, { optional: true }),
-        dates: str(r.dates, `${f}.dates`, LIMITS.roleField, { optional: true }),
-      };
-    });
-  }
+  const resumeIn = resumeInput(resume, `${field}.resume`);
   const kw = v.keywords;
   if (!isObj(kw)) throw new InputError(400, "bad_request", `${field}.keywords`);
   let coverage: Record<string, unknown> = {};
@@ -257,16 +347,13 @@ function newJob(v: unknown, field: string): NewJob {
 
   const input: JobInput = {
     posting: str(v.posting, `${field}.posting`, LIMITS.posting, { min: LIMITS.postingMin }),
-    resume: {
-      text: str(resume.text, `${field}.resume.text`, LIMITS.resume, { min: LIMITS.resumeMin }),
-      roles,
-    },
+    resume: resumeIn,
     keywords: {
       matched: strList(kw.matched, `${field}.keywords.matched`, LIMITS.keywords, LIMITS.keyword),
       missing: strList(kw.missing, `${field}.keywords.missing`, LIMITS.keywords, LIMITS.keyword),
     },
     coverage,
-    draft: { sections: sections(draft.sections, `${field}.draft.sections`) },
+    draft: { sections: sections(draft.sections, `${field}.draft.sections`, entryRefs(resumeIn)) },
   };
 
   const qs = v.questions ?? [];

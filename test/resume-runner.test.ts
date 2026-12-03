@@ -368,3 +368,20 @@ describe.skipIf(process.platform !== "win32")(
     }, 60_000);
   },
 );
+
+describe("resume.rewrite type files", () => {
+  it("ask for structured sections and keep the verbatim structure rule", () => {
+    const dir = path.join(ROOT, "runner", "types", "resume.rewrite");
+    const schema = JSON.parse(readFileSync(path.join(dir, "schema.json"), "utf8")) as {
+      properties: { sections: { items: { required: string[]; properties: Record<string, unknown> } } };
+    };
+    const item = schema.properties.sections.items;
+    expect(item.required).toEqual(["id", "heading", "lines", "intro", "skills", "entries"]);
+    const entry = (item.properties.entries as { items: { required: string[] } }).items;
+    expect(entry.required).toEqual(["ref", "heading", "dates", "bullets", "groups"]);
+    const prompt = readFileSync(path.join(dir, "prompt.md"), "utf8");
+    expect(prompt).toContain("copy `ref`, `heading` and `dates` exactly");
+    expect(prompt).toContain('keep the "- " at the start of every bullet line');
+    expect([...prompt].every((c) => c.charCodeAt(0) < 128)).toBe(true);
+  });
+});

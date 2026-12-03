@@ -16,6 +16,7 @@ import type {
   RunPhase,
   Section,
 } from "./model";
+import { withInputDefaults } from "./model";
 
 export const APP_MIGRATIONS: readonly string[] = [
   // 1: jobs, versions, state history, saved facts, run metadata (no text).
@@ -184,7 +185,7 @@ function toJob(r: Row): Job {
     phase: (r.phase as Phase | null) ?? null,
     company: String(r.company),
     title: String(r.title),
-    input: j<JobInput>(r.input),
+    input: withInputDefaults(j<JobInput>(r.input)),
     questions: j<Question[]>(r.questions),
     pending: r.pending ? j<Pending>(r.pending) : null,
     notes: j<string[]>(r.notes),
