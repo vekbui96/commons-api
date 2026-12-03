@@ -237,7 +237,7 @@ the server architecture plan's `work-view-contract.md`; the API checks only
   schema: 1, generatedAt,
   budget: { verdict: "normal"|"no-opus"|"hold", detail },
   queue: { mode: "off"|"shadow"|"live", jobs: [{ id, kind, repo, issue, title, url, priority,
-    status: "queued"|"leased"|"running"|"done"|"failed"|"dead", attempts, reason,
+    status: "queued"|"leased"|"running"|"done"|"failed"|"dead"|"parked", attempts, reason,
     createdAt, startedAt, endedAt, notBefore, wouldStart }] },
   loops: [{ name, repo, task, state: "idle"|"running"|"disabled", needsVe,
     current: null | { runId, mode, issue, title, url, step,
@@ -248,9 +248,79 @@ the server architecture plan's `work-view-contract.md`; the API checks only
   recent: [{ loop, runId, issue, title, url, outcome: "deployed"|"failed"|"rolled-back"|"skipped"|"proposed",
     startedAt, endedAt, durationSec, costUsd, model }],
   events: [{ ts, source, type, repo, issue, detail }],
+  inbox: [{ id: "inb_...", kind: "failed"|"review"|"input"|"deploy-uncertain", loop, repo, issue,
+    title, url, question, since, blocking: "nothing"|"this loop's deploys",
+    options: [{ action, label, needsText }] }],   // optional; parked jobs (status "parked") leave the queue
   stale            // added by the API
 }
 ```
+
+### `loops`: inbox actions, `POST /api/apps/loops/actions` (owner only)
+
+The "Waiting on you" inbox: the work view's `inbox` array (shape in
+`work-view.json`, below) lists items Ve must act on, each with `options`
+(`{ action, label, needsText }`). Acting on one asks the ops hub to do it; the
+API only drops a request file for the hub (`COMMONS_INBOX_REQUESTS_DIR`,
+default `D:\hub\state\inbox-requests`) and never acts on GitHub itself.
+
+- Request: `Content-Type: application/json`, the usual write checks (identity,
+  allowed `Origin`, `X-Commons-Token`) **plus** the header
+  **`X-Commons-Action: 1`** (exactly `1`). Body, no other keys:
+
+  ```json
+  { "inboxId": "inb_...", "action": "retry", "text": "optional" }
+  ```
+
+  - `inboxId`: `^inb_[A-Za-z0-9_-]{6,64}$`.
+  - `action`: one of `retry`, `close`, `approve`, `approve-note`, `answer`,
+    `continue`, `rollback`.
+  - `text`: a string, only for `approve-note` and `answer`; required (not
+    blank) when the offered option has `needsText: true`. Control characters
+    (except tab and newline; CR/CRLF become LF) and bidi overrides are
+    removed, then it is trimmed; at most 2000 characters after that.
+  - The `inboxId` must be in the current work view's `inbox` and `action` one
+    of its `options` (the hub checks again when it applies it).
+
+- `202 { "requestId": "<uuid v4, lower case>" }`: one new request file was
+  created (exclusive create, never overwritten). Poll for the outcome.
+- Errors: `{ "ok": false, "error": "<code>" }`, `Cache-Control: no-store`, never
+  a path. Identity, Origin and CSRF errors (see Security) come first.
+
+  | Status | `error`                  | When                                                                  |
+  | ------ | ------------------------ | --------------------------------------------------------------------- |
+  | `403`  | `action_header_required` | `X-Commons-Action` missing or not `1`                                 |
+  | `429`  | `rate_limited`           | more than 30 action requests in the last hour (`Retry-After` seconds) |
+  | `400`  | `invalid_body`           | not a JSON object, or unknown keys                                    |
+  | `400`  | `invalid_inbox_id`       | `inboxId` missing or not the pattern                                  |
+  | `400`  | `invalid_action`         | `action` missing or not in the list                                   |
+  | `400`  | `invalid_text`           | `text` is not a string                                                |
+  | `400`  | `text_not_allowed`       | `text` sent with an action other than `approve-note` / `answer`       |
+  | `400`  | `text_too_long`          | over 2000 characters after cleaning                                   |
+  | `400`  | `text_required`          | the option has `needsText: true` and `text` is missing or blank       |
+  | `409`  | `not_offered`            | no such inbox item in the current view, or it does not offer `action` |
+  | `502`  | `view_invalid`           | the work view is invalid (as for `GET /view`)                         |
+  | `503`  | `view_not_ready`         | the work view cannot be read right now                                |
+  | `503`  | `inbox_unavailable`      | the drop folder is missing or the API may not write there             |
+  | `500`  | `request_conflict`       | (should never happen) the request id already existed                  |
+
+  The rate limit counts every request that passes the header check, accepted
+  or not.
+
+### `loops`: `GET /api/apps/loops/actions/<requestId>` (owner only)
+
+The outcome of one action request, read from the hub's result file
+(`COMMONS_INBOX_RESULTS_DIR`, default `D:\hub\state\inbox-results`).
+`Cache-Control: no-store`.
+
+- `200 { "status": "pending" | "applied" | "rejected", "detail": string | null }`.
+  No result file yet = `{ "status": "pending", "detail": null }`. `detail` is
+  the hub's plain-English note (e.g. "already handled"), at most 1000
+  characters.
+- Errors: `400 invalid_request_id` (not a lower-case uuid v4),
+  `502 result_invalid` (the hub's file is not valid), `503 inbox_unavailable`
+  (cannot be read right now).
+- Poll every few seconds until `applied` or `rejected`; the hub applies
+  requests on its dispatcher tick, so it can take a minute.
 
 ### `profiles`: visitor profiles editor (owner only)
 

@@ -1,6 +1,16 @@
 import { Router, type Response } from "express";
 import { readFileSync, statSync } from "node:fs";
 import { defineAppRouter } from "../../core";
+import {
+  checkBody,
+  checkOffered,
+  createRateLimiter,
+  DEFAULT_REQUESTS_DIR,
+  DEFAULT_RESULTS_DIR,
+  readResult,
+  REQUEST_ID,
+  writeRequest,
+} from "./actions";
 
 /** Where the ops hub writes the work view. Override with COMMONS_WORK_VIEW_PATH (non-secret config). */
 export const DEFAULT_WORK_VIEW_PATH = "D:\\hub\\state\\work-view.json";
@@ -105,14 +115,81 @@ function send(res: Response, result: Result, now: number) {
   }
 }
 
-export function createLoopsRouter(getPath: () => string, now: () => number = Date.now): Router {
+export interface ActionOptions {
+  /** The hub's drop folder for inbox requests. */
+  requestsDir: () => string;
+  /** The hub's folder of request outcomes. */
+  resultsDir: () => string;
+  /** Ids, codes and counts only. */
+  log?: (msg: string) => void;
+  newId?: () => string;
+}
+
+/** CSRF guard for inbox actions, on top of core's Origin + X-Commons-Token checks. */
+export const ACTION_HEADER = "X-Commons-Action";
+
+function fail(res: Response, status: number, error: string) {
+  res.status(status).json({ ok: false, error });
+}
+
+export function createLoopsRouter(
+  getPath: () => string,
+  now: () => number = Date.now,
+  actions: ActionOptions = {
+    requestsDir: () => DEFAULT_REQUESTS_DIR,
+    resultsDir: () => DEFAULT_RESULTS_DIR,
+  },
+): Router {
   const read = createViewReader(getPath);
+  const take = createRateLimiter();
+  const log = actions.log ?? (() => undefined);
   const router = Router();
   router.get("/view", (_req, res) => send(res, read(), now()));
+
+  router.post("/actions", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    if (req.get(ACTION_HEADER) !== "1") return fail(res, 403, "action_header_required");
+    const limited = take(now());
+    if (!limited.ok) {
+      res.set("Retry-After", String(limited.retryAfterSec));
+      log("inbox action rate_limited");
+      return fail(res, 429, "rate_limited");
+    }
+    const checked = checkBody(req.body);
+    if (!checked.ok) return fail(res, 400, checked.error);
+    const view = read();
+    if (view.ok === "missing") return fail(res, 409, "not_offered");
+    if (!view.ok) return fail(res, view.status, view.error);
+    const offered = checkOffered(view.view, checked.body);
+    if (offered === "text_required") return fail(res, 400, offered);
+    if (offered) return fail(res, 409, offered);
+    const by = req.get("tailscale-user-login")?.trim().toLowerCase() || "owner";
+    const written = writeRequest(actions.requestsDir(), checked.body, by, now(), actions.newId);
+    if (!written.ok) {
+      log(`inbox action ${checked.body.action} failed ${written.error}`);
+      return fail(res, written.status, written.error);
+    }
+    log(`inbox action ${checked.body.action} queued ${written.requestId}`);
+    res.status(202).json({ requestId: written.requestId });
+  });
+
+  router.get("/actions/:requestId", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const id = req.params.requestId;
+    if (!REQUEST_ID.test(id)) return fail(res, 400, "invalid_request_id");
+    const result = readResult(actions.resultsDir(), id);
+    if (!result.ok) return fail(res, result.status, result.error);
+    res.json({ status: result.status, detail: result.detail });
+  });
+
   return router;
 }
 
-// The env var is read per request so a service restart is not the only way to repoint it in dev.
-export default defineAppRouter(() =>
-  createLoopsRouter(() => process.env.COMMONS_WORK_VIEW_PATH?.trim() || DEFAULT_WORK_VIEW_PATH),
+// The env vars are read per request so a service restart is not the only way to repoint them in dev.
+export default defineAppRouter((ctx) =>
+  createLoopsRouter(() => ctx.env("COMMONS_WORK_VIEW_PATH") ?? DEFAULT_WORK_VIEW_PATH, Date.now, {
+    requestsDir: () => ctx.env("COMMONS_INBOX_REQUESTS_DIR") ?? DEFAULT_REQUESTS_DIR,
+    resultsDir: () => ctx.env("COMMONS_INBOX_RESULTS_DIR") ?? DEFAULT_RESULTS_DIR,
+    log: (msg) => ctx.log(msg),
+  }),
 );
