@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +25,16 @@ function ps(body: string): unknown {
   return JSON.parse(r.stdout);
 }
 const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+/** A copy of runner/ whose LowRights.cs no longer matches the kit pin (one added comment line). */
+function tamperedRunner(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "runner-copy-"));
+  dirs.push(dir);
+  cpSync(path.join(ROOT, "runner"), dir, { recursive: true });
+  const cs = path.join(dir, "LowRights.cs");
+  writeFileSync(cs, readFileSync(cs, "utf8") + "// hand edit\n");
+  return dir;
+}
 
 function runFile(
   runId: string,
@@ -163,12 +174,44 @@ describe.skipIf(!available)("runner/lib.ps1", () => {
   it("scrubs API keys and parent-session markers but keeps CLAUDE_CONFIG_DIR, and checks reduced tokens", () => {
     const out = ps(`@{
       scrub = @(Get-ScrubbedEnvNames @('ANTHROPIC_API_KEY','CLAUDECODE','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CONFIG_DIR','PATH'))
-      reduced = Test-TokenReduced 'elevated=1 elevationType=1 integrity=0x2000 adminEnabled=False privileges=SeChangeNotifyPrivilege'
-      full = Test-TokenReduced 'elevated=1 elevationType=1 integrity=0x3000 adminEnabled=True privileges=SeDebugPrivilege'
-    } | ConvertTo-Json`) as { scrub: string[]; reduced: boolean; full: boolean };
+      lua = Test-TokenReduced 'elevated=0 elevationType=1 integrity=0x2000 adminEnabled=False adminState=deny-only privileges=SeChangeNotifyPrivilege'
+      safer = Test-TokenReduced 'elevated=1 elevationType=1 integrity=0x2000 adminEnabled=False adminState=deny-only privileges=SeChangeNotifyPrivilege'
+      oldSafer = Test-TokenReduced 'elevated=1 elevationType=1 integrity=0x2000 adminEnabled=False privileges=SeChangeNotifyPrivilege'
+      absent = Test-TokenReduced 'elevated=0 elevationType=1 integrity=0x2000 adminEnabled=False adminState=absent privileges=SeChangeNotifyPrivilege'
+      high = Test-TokenReduced 'elevated=0 elevationType=1 integrity=0x3000 adminEnabled=False adminState=deny-only privileges=SeChangeNotifyPrivilege'
+      priv = Test-TokenReduced 'elevated=0 elevationType=1 integrity=0x2000 adminEnabled=False adminState=deny-only privileges=SeChangeNotifyPrivilege,SeDebugPrivilege'
+      full = Test-TokenReduced 'elevated=1 elevationType=1 integrity=0x3000 adminEnabled=True adminState=enabled privileges=SeDebugPrivilege'
+      empty = Test-TokenReduced ''
+    } | ConvertTo-Json`) as Record<string, unknown>;
     expect(out.scrub).toEqual(["ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK"]);
-    expect(out.reduced).toBe(true);
-    expect(out.full).toBe(false);
+    expect(out.lua).toBe(true);
+    for (const k of ["safer", "oldSafer", "absent", "high", "priv", "full", "empty"])
+      expect([k, out[k]]).toEqual([k, false]);
+  });
+
+  it("pins the launcher to the loop kit by hash", () => {
+    const lock = JSON.parse(readFileSync(path.join(ROOT, "runner", "kit.lock.json"), "utf8")) as {
+      kit: string;
+      version: string;
+      files: Record<string, string>;
+    };
+    expect(lock).toMatchObject({ kit: "innovation-loop-kit", version: "1.0.0" });
+    expect(Object.keys(lock.files).sort()).toEqual(["LowRights.cs", "verify-kit.ps1"]);
+    for (const [name, hash] of Object.entries(lock.files)) {
+      const text = readFileSync(path.join(ROOT, "runner", name), "utf8").replace(/\r\n/g, "\n");
+      expect([name, createHash("sha256").update(text, "utf8").digest("hex")]).toEqual([name, hash]);
+    }
+    // the kit's class, not the old SAFER copy
+    expect(readFileSync(path.join(ROOT, "runner", "LowRights.cs"), "utf8")).toContain("LUA_TOKEN");
+    const copy = tamperedRunner();
+    const pin = ps(`@{
+      good = Test-KitPin ${q(path.join(ROOT, "runner"))}
+      bad = Test-KitPin ${q(copy)}
+      none = Test-KitPin ${q(tmpdir())}
+    } | ConvertTo-Json`) as Record<string, string>;
+    expect(pin.good).toBe("");
+    expect(pin.bad).toBe("LowRights.cs differs from kit 1.0.0");
+    expect(pin.none).toBe("no kit.lock.json");
   });
 });
 
@@ -198,7 +241,12 @@ function runnerRoot({ verdict = "normal", dailyCap = 5, timeoutMinutes = 1 } = {
   return { root, configPath };
 }
 
-function runRunner(root: string, configPath: string, env: Record<string, string> = {}) {
+function runRunner(
+  root: string,
+  configPath: string,
+  env: Record<string, string> = {},
+  { direct = true, runJob = RUN_JOB } = {},
+) {
   const r = spawnSync(
     "powershell.exe",
     [
@@ -207,14 +255,14 @@ function runRunner(root: string, configPath: string, env: Record<string, string>
       "-ExecutionPolicy",
       "Bypass",
       "-File",
-      RUN_JOB,
+      runJob,
       "-Root",
       root,
       "-ClaudeExe",
       process.execPath,
       "-ClaudePrefix",
       FAKE,
-      "-Direct",
+      ...(direct ? ["-Direct"] : []),
       "-GraceSeconds",
       "0",
       "-ConfigPath",
@@ -385,3 +433,52 @@ describe("resume.rewrite type files", () => {
     expect([...prompt].every((c) => c.charCodeAt(0) < 128)).toBe(true);
   });
 });
+
+describe.skipIf(process.platform !== "win32")(
+  "runner/run-job.ps1 with the kit's reduced-token launcher (fake claude)",
+  { timeout: 60_000 },
+  () => {
+    it("starts claude only under a token with elevated=0 and Administrators deny-only", () => {
+      const self = ps(
+        `Add-Type -Path ${q(path.join(ROOT, "runner", "LowRights.cs"))}; [InnovationLoopLowRights]::Inspect(0) | ConvertTo-Json`,
+      ) as string;
+      // only an admin account has an Administrators group to make deny-only (Ve's is one; CI runners vary)
+      if (!/adminState=(enabled|deny-only)/.test(self)) return;
+      const { root, configPath } = runnerRoot();
+      writeFileSync(
+        path.join(root, "queue", "r_aaaaaaaaaaa7.json"),
+        JSON.stringify(runFile("r_aaaaaaaaaaa7")),
+      );
+      runRunner(root, configPath, {}, { direct: false });
+      const r = result(root, "r_aaaaaaaaaaa7");
+      expect(r).toMatchObject({ outcome: "ok", started: true });
+      const token = String(r.tokenState);
+      expect(token).toMatch(/^elevated=0 /);
+      expect(token).toContain("adminState=deny-only");
+      expect(token).toMatch(/integrity=0x2000 /);
+    });
+
+    it("refuses to start claude when the launcher does not match the kit pin", () => {
+      const runner = tamperedRunner();
+      const { root, configPath } = runnerRoot();
+      const record = path.join(root, "record.json");
+      writeFileSync(
+        path.join(root, "queue", "r_aaaaaaaaaaa8.json"),
+        JSON.stringify(runFile("r_aaaaaaaaaaa8")),
+      );
+      runRunner(
+        root,
+        configPath,
+        { FAKE_CLAUDE_RECORD: record },
+        { direct: false, runJob: path.join(runner, "run-job.ps1") },
+      );
+      expect(result(root, "r_aaaaaaaaaaa8")).toMatchObject({
+        outcome: "runner_misconfigured",
+        started: false,
+      });
+      expect(existsSync(record)).toBe(false);
+      const log = readFileSync(path.join(root, "logs", "runner.log"), "utf8");
+      expect(log).toContain("launcher refused: LowRights.cs differs from kit 1.0.0");
+    });
+  },
+);

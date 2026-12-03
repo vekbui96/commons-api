@@ -25,7 +25,9 @@
   stored password) or Password (prompts), RunLevel Limited, MultipleInstances IgnoreNew:
     \Commons\resume-ai-runner   -Lane interactive, 30 min limit (commons-api starts it as LocalSystem)
     \AI\runner-background        -Lane background, 2 h limit (the hub starts it as Ve; Ve gets run access)
-  The runner starts claude under a reduced token itself.
+  The runner starts claude under a reduced token itself: the loop kit's LUA launcher (LowRights.cs,
+  pinned by hash in kit.lock.json), which must read back elevated=0, Administrators deny-only and
+  Medium integrity, or claude is never resumed.
 
   -SelfTest [-Lane interactive|background|both]: one canned, fake-data run per lane through the real
   task (interactive: resume.analyse; background: runner.ping on Haiku). Checks the outcome is ok
@@ -114,6 +116,9 @@ function Get-TypeFolders {
 function Copy-Bin {
     $types = Get-TypeFolders
     $null = [IO.File]::ReadAllText((Join-Path $Here 'config.json')) | ConvertFrom-Json
+    # The launcher is the loop kit's, pinned by hash: refuse to install a hand-edited LowRights.cs.
+    $pin = Test-KitPin $Here
+    if ($pin) { throw "launcher pin: $pin (resync with the kit's sync-kit.ps1, never edit by hand)" }
     # Keep the current bin\ as bin.prev\ (elevated-only, like bin\).
     if (Test-Path -LiteralPath (Join-Path $Bin 'run-job.ps1')) {
         if (Test-Path -LiteralPath $BinPrev) { Remove-Item -LiteralPath $BinPrev -Recurse -Force }
@@ -121,8 +126,8 @@ function Copy-Bin {
         Copy-Item -Path (Join-Path $Bin '*') -Destination $BinPrev -Recurse -Force
     }
     Set-BinAcl $Bin
-    $want = @('run-job.ps1', 'lib.ps1', 'LowRights.cs', 'config.json', 'types')
-    foreach ($f in $want[0..3]) { Copy-Item -LiteralPath (Join-Path $Here $f) -Destination $Bin -Force }
+    $want = @('run-job.ps1', 'lib.ps1', 'LowRights.cs', 'kit.lock.json', 'verify-kit.ps1', 'config.json', 'types')
+    foreach ($f in @($want | Where-Object { $_ -ne 'types' })) { Copy-Item -LiteralPath (Join-Path $Here $f) -Destination $Bin -Force }
     $tDir = Join-Path $Bin 'types'
     New-Item -ItemType Directory -Path $tDir -Force | Out-Null
     foreach ($n in $types.Keys) {
@@ -136,6 +141,8 @@ function Copy-Bin {
     Get-ChildItem -LiteralPath $Bin | Where-Object { $want -notcontains $_.Name } | Remove-Item -Recurse -Force
     $check = Get-AiTypes $tDir
     if ($check.Problems.Count -or $check.Types.Count -ne $types.Count) { throw "installed types do not validate: $($check.Problems -join '; ')" }
+    $pin = Test-KitPin $Bin
+    if ($pin) { throw "installed launcher pin: $pin" }
     Write-Host "copied the runner and $($types.Count) job type(s) to $Bin ($((@($types.Keys) | Sort-Object) -join ', '))"
 }
 
@@ -228,7 +235,9 @@ function Invoke-SelfTestInteractive {
     Show-Checks $r ([ordered]@{
             'outcome ok (tools, MCP and apiKeySource checked by the runner)' = ($r.outcome -eq 'ok')
             'claude was started'                                             = ($r.started -eq $true)
-            'claude token reduced'                                           = (Test-TokenReduced "$($r.tokenState)")
+            'claude token elevated=0'                                        = ("$($r.tokenState)" -match '^elevated=0 ')
+            'claude token Administrators deny-only'                          = ("$($r.tokenState)" -match '(^| )adminState=deny-only( |$)')
+            'claude token reduced (Medium, standard privileges)'             = (Test-TokenReduced "$($r.tokenState)")
             'work dir removed'                                               = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
             'type resume.analyse'                                            = ("$($r.type)" -eq 'resume.analyse')
             'analyse output has questions'                                   = ($null -ne $r.output -and $r.output.PSObject.Properties.Name -contains 'questions')
@@ -250,7 +259,9 @@ function Invoke-SelfTestBackground {
     Show-Checks $r ([ordered]@{
             'outcome ok (tools, MCP and apiKeySource checked by the runner)' = ($r.outcome -eq 'ok')
             'claude was started'                                             = ($r.started -eq $true)
-            'claude token reduced'                                           = (Test-TokenReduced "$($r.tokenState)")
+            'claude token elevated=0'                                        = ("$($r.tokenState)" -match '^elevated=0 ')
+            'claude token Administrators deny-only'                          = ("$($r.tokenState)" -match '(^| )adminState=deny-only( |$)')
+            'claude token reduced (Medium, standard privileges)'             = (Test-TokenReduced "$($r.tokenState)")
             'work dir removed'                                               = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
             'v2 result on the background lane'                               = ($r.version -eq 2 -and "$($r.lane)" -eq 'background' -and "$($r.type)" -eq 'runner.ping')
             'ping answered'                                                  = ("$($r.output.reply)" -match '(?i)^\s*ping\s*$')

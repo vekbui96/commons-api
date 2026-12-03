@@ -1,0 +1,11 @@
+{
+  "kit": "innovation-loop-kit",
+  "version": "1.0.0",
+  "source": "~\\.claude\\skills\\loop-scaffold\\kit on server-pc (moves to vekbui96/homelab loop-kit/)",
+  "hash": "sha256 of the file text with CRLF normalized to LF",
+  "note": "Files listed here are owned by the kit: never edit them in this repo. Change the kit, release, then sync-kit.ps1. Files not listed are this loop's own.",
+  "files": {
+    "LowRights.cs": "3c1880983b677851f5c97764a2c5607dfa76cc56e706f3d1f3f761dbbc80a25b",
+    "verify-kit.ps1": "7252ee507be66dabf3133709b52db0c4fb14cc25117fc9945db5b9e4f1d36225"
+  }
+}

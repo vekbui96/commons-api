@@ -12,7 +12,8 @@ until then the hub calls Claude directly, as before. API contract: `docs/api-con
 | -------------------- | ------------------------------------------------------------------------------------------------------ |
 | `run-job.ps1`        | a lane task's script: drain the lane's run files, one `claude -p` per run, write results               |
 | `lib.ps1`            | pure helpers (types, validation, input framing, claude arguments, outcomes, caps), tested              |
-| `LowRights.cs`       | the loop kit's reduced-token launcher (copied, not imported)                                           |
+| `LowRights.cs`       | the loop kit's LUA reduced-token launcher, kit 1.0.0, never edited here                                |
+| `kit.lock.json`      | pins `LowRights.cs` (and the kit's `verify-kit.ps1`) by SHA-256; resync with the kit's `sync-kit.ps1`  |
 | `config.json`        | Ve's limits: resume cap, timeout, turns, budget, effort, models; global daily ceiling                  |
 | `types\<type>\`      | job types: `type.json`, `prompt.md`, `schema.json` (`resume.analyse`, `resume.rewrite`, `runner.ping`) |
 | `install-runner.ps1` | install / `-SelfTest` / `-BinOnly` / `-Remove` (elevated, by Ve; never by an agent)                    |
@@ -69,8 +70,11 @@ the v1 input header, so their runs are byte-for-byte what they were.
 3. It writes `work\<runId>\input.txt`: each declared field JSON-encoded between
    `<<<DATA name NONCE>>>` and `<<<END name NONCE>>>` with a random nonce, control characters stripped.
 4. It removes `ANTHROPIC_*` and `CLAUDE*` variables (keeps `CLAUDE_CONFIG_DIR`) and starts claude
-   under a reduced token (Administrators deny-only, Medium integrity; killed if not), in the empty
-   work dir, with:
+   under a reduced token, in the empty work dir. The launcher is the loop kit's `LowRights.cs`, loaded
+   only when it matches `kit.lock.json` (else every run is `runner_misconfigured` and claude never
+   starts): CreateRestrictedToken(LUA) + Medium integrity, child created suspended and resumed only
+   when its own token reads `elevated=0`, Administrators deny-only, Medium, standard privileges;
+   `run-job.ps1` re-checks the same on the logged token state. Command line:
    `-p --model <m> --effort <e> --max-turns <n> --max-budget-usd <usd> --output-format stream-json --verbose --tools "" --disallowedTools <all built-ins> --safe-mode --setting-sources "" --strict-mcp-config --no-session-persistence --disable-slash-commands --permission-mode dontAsk --permission-prompts none --system-prompt-file <type prompt> --json-schema <inline>`
    (a tool type: `--tools WebSearch,WebFetch --allowedTools WebSearch,WebFetch` and every other
    built-in disallowed). Flags checked against Claude Code 2.1.334.

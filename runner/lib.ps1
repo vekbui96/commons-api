@@ -611,14 +611,47 @@ function Get-QueueEntries {
 # ---------------------------------------------------------------------------------------------------
 # Token and environment
 
-# Reduced = Administrators not enabled, integrity Medium or lower, only standard-user privileges.
+# Reduced, as the loop kit's LUA launcher (LowRights.cs, kit 1.0.0) proves it: TokenElevation 0, the
+# Administrators group present as deny-only, integrity Medium or lower, and only standard-user privileges.
+# Stricter than the kit's own check, which also accepts Administrators absent: this runner always runs as
+# the owner (an admin account), so anything but deny-only means the filter did not apply.
+# The older SAFER token (elevated=1, adminEnabled=False) is refused.
 function Test-TokenReduced {
-    param([string]$State)
-    if ($State -notmatch 'adminEnabled=False' -or $State -notmatch 'integrity=0x(2000|1000)\b') { return $false }
-    $m = [regex]::Match($State, 'privileges=(\S*)')
+    param([AllowNull()][AllowEmptyString()][string]$State)
+    if ([string]::IsNullOrEmpty($State)) { return $false }
+    if ($State -notmatch '^elevated=0 ') { return $false }
+    if ($State -notmatch '(^| )adminState=deny-only( |$)') { return $false }
+    if ($State -notmatch '(^| )integrity=0x(2000|1000)( |$)') { return $false }
+    $m = [regex]::Match($State, '(^| )privileges=(\S*)')
     if (-not $m.Success) { return $false }
-    foreach ($p in ($m.Groups[1].Value -split ',' | Where-Object { $_ })) { if ($script:StandardUserPrivileges -notcontains $p) { return $false } }
+    foreach ($p in @($m.Groups[2].Value -split ',' | Where-Object { $_ })) { if ($script:StandardUserPrivileges -notcontains $p) { return $false } }
     return $true
+}
+
+# SHA-256 of a file's text with CRLF normalized to LF (the loop kit's hash).
+function Get-KitHash {
+    param([string]$Path)
+    $text = [IO.File]::ReadAllText($Path) -replace "`r`n", "`n"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+# '' when every file kit.lock.json in $Dir pins is present and matches, else the first problem.
+function Test-KitPin {
+    param([string]$Dir)
+    $lockPath = Join-Path $Dir 'kit.lock.json'
+    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) { return 'no kit.lock.json' }
+    try { $lock = [IO.File]::ReadAllText($lockPath) | ConvertFrom-Json } catch { return 'kit.lock.json is not JSON' }
+    if ($null -eq $lock -or "$($lock.kit)" -ne 'innovation-loop-kit' -or $null -eq $lock.files) { return 'kit.lock.json is not an innovation-loop-kit lock' }
+    $names = @($lock.files.PSObject.Properties | Where-Object { $null -ne $_ } | ForEach-Object { $_.Name })
+    if ($names -notcontains 'LowRights.cs') { return 'kit.lock.json does not pin LowRights.cs' }
+    foreach ($n in $names) {
+        $f = Join-Path $Dir $n
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { return "$n missing" }
+        if ((Get-KitHash $f) -ne "$($lock.files.$n)".ToLowerInvariant()) { return "$n differs from kit $($lock.version)" }
+    }
+    return ''
 }
 
 # Environment variables removed before claude starts: no API key, no other provider, no parent session markers.

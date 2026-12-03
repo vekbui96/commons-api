@@ -92,8 +92,14 @@ try {
     $Types = $loaded.Types
     foreach ($pr in $loaded.Problems) { Write-Log "type refused: $pr" }
 
+    # The launcher is the loop kit's LowRights.cs, pinned by hash in kit.lock.json: refuse to load anything else.
+    $launcherProblem = ''
     if (-not $Direct) {
-        if (-not ('CommonsLowRights' -as [type])) { Add-Type -Path (Join-Path $Bin 'LowRights.cs') }
+        $launcherProblem = Test-KitPin $Bin
+        if (-not $launcherProblem -and -not ('InnovationLoopLowRights' -as [type])) {
+            try { Add-Type -Path (Join-Path $Bin 'LowRights.cs') } catch { $launcherProblem = "LowRights.cs did not load: $($_.Exception.Message)" }
+        }
+        if ($launcherProblem) { Write-Log "launcher refused: $launcherProblem" }
     }
 
     function Start-Claude {
@@ -120,23 +126,26 @@ try {
             if (-not ($r.Cancelled -or $r.TimedOut)) { $r.ExitCode = $p.ExitCode }
             return $r
         }
+        if ($launcherProblem) { throw "TOKEN_NOT_REDUCED launcher refused: $launcherProblem" }
         $cmdLine = (ConvertTo-CmdArg $ClaudeExe) + ' ' + $argString
-        $s = [CommonsLowRights]::Start($ClaudeExe, $cmdLine, $WorkDir, $StdIn, $StdOut, $StdErr) -split '\|', 3
+        # Start creates the child SUSPENDED and resumes it only if its own token passes the kit's check.
+        try { $s = [InnovationLoopLowRights]::Start($ClaudeExe, $cmdLine, $WorkDir, $StdIn, $StdOut, $StdErr) -split '\|', 3 }
+        catch { throw "TOKEN_NOT_REDUCED $($_.Exception.Message)" }
         $childPid = [int]$s[0]; $h = [long]$s[1]
         try {
-            try { $r.Token = [CommonsLowRights]::Inspect($childPid) } catch { $r.Token = "unreadable: $($_.Exception.Message)" }
+            try { $r.Token = [InnovationLoopLowRights]::Inspect($childPid) } catch { $r.Token = "unreadable: $($_.Exception.Message)" }
             if (-not (Test-TokenReduced $r.Token)) {
                 & taskkill.exe /PID $childPid /T /F 2>&1 | Out-Null
                 throw "TOKEN_NOT_REDUCED $($r.Token)"
             }
             while ($true) {
-                $code = [CommonsLowRights]::Wait($h, 2000)
+                $code = [InnovationLoopLowRights]::Wait($h, 2000)
                 if ($code -ne -1) { $r.ExitCode = [int]$code; break }
                 if (Test-Path -LiteralPath $CancelPath) { $r.Cancelled = $true }
                 elseif ((Get-Date) -gt $deadline) { $r.TimedOut = $true }
                 if ($r.Cancelled -or $r.TimedOut) { & taskkill.exe /PID $childPid /T /F 2>&1 | Out-Null; break }
             }
-        } finally { [CommonsLowRights]::CloseProcess($h) }
+        } finally { [InnovationLoopLowRights]::CloseProcess($h) }
         return $r
     }
 
@@ -213,6 +222,8 @@ try {
             $tools = @($type.toolList)
             $claudeArgs = Get-ClaudeArgs -Config $limits -Model $model -PromptFile $type.promptPath -SchemaJson (Get-CompactSchema $type.schemaPath) -Tools $tools
             $outPath = Join-Path $work 'stdout.jsonl'; $errPath = Join-Path $work 'stderr.txt'
+            # No proven launcher, no claude (and no cap spent).
+            if ($launcherProblem) { $res.outcome = 'runner_misconfigured'; Write-Log "run ${runId}: refused, launcher not usable"; return }
             # Reserve the run under the lock (the other lane may be checking the same counters).
             $capWhy = Invoke-WithFileLock $dailyLock {
                 $s = Read-DailyState $dailyPath
@@ -251,7 +262,7 @@ try {
             if ($o.Outcome -eq 'runner_failed' -and -not $stream.Result) { Write-Log "run ${runId}: claude exit $($p.ExitCode), no result event (stderr $($errText.Length) chars, not logged)" }
         } catch {
             $msg = "$($_.Exception.Message)"
-            if ($msg -like 'TOKEN_NOT_REDUCED*') { $res.outcome = 'runner_misconfigured'; Write-Log "run ${runId}: child token not reduced; killed" }
+            if ($msg -like 'TOKEN_NOT_REDUCED*') { $res.outcome = 'runner_misconfigured'; Write-Log "run ${runId}: refused to run claude without a reduced token ($($msg.Substring(18).Trim()))" }
             else { $res.outcome = 'runner_failed'; Write-Log "run ${runId}: $($_.Exception.GetType().Name)" }
         } finally {
             $res.durationMs = [int]((Get-Date) - $started).TotalMilliseconds
