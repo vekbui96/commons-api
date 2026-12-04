@@ -39,6 +39,9 @@ $script:Verdicts = @('normal', 'no-opus', 'unknown', 'hold')
 $script:InputFields = @('company', 'title', 'posting', 'resume', 'keywords', 'coverage', 'draft', 'gapQuestions',
     'answers', 'skipped', 'facts', 'previous', 'feedback')
 
+# The provider layer (model specs, the providers block, per-provider caps, the codex and ollama adapters).
+. (Join-Path $PSScriptRoot 'providers.ps1')
+
 # One argument quoted for a Windows command line (CommandLineToArgvW / MSVCRT rules).
 function ConvertTo-CmdArg {
     param([AllowEmptyString()][string]$Value)
@@ -117,15 +120,10 @@ function Test-TypeDefinition {
     if (-not $script:PriorityRank.ContainsKey("$($t.priority)")) { & $fail "priority must be high, normal or low" }
     if ($script:Lanes -notcontains "$($t.lane)") { & $fail 'lane must be interactive or background' }
 
+    $tools = @($t.tools | Where-Object { $null -ne $_ })
+    # A verdict's entry: a model, an ordered list of them, or null. 'provider:model' or a bare claude name.
     if ($null -eq $t.models -or $t.models -isnot [pscustomobject]) { & $fail 'models is missing' }
-    else {
-        foreach ($v in $script:Verdicts) {
-            if (-not (Test-HasProp $t.models $v)) { & $fail "models.$v is missing (use null to skip)"; continue }
-            $m = $t.models.$v
-            if ($null -ne $m -and "$m" -notmatch '^(@normal|@fallback|claude-[a-z0-9][a-z0-9.-]{1,60})$') { & $fail "models.$v '$m' is not a claude model" }
-        }
-        if ((Test-HasProp $t.models 'hold') -and $null -ne $t.models.hold) { & $fail 'models.hold must be null (nothing runs on hold)' }
-    }
+    else { foreach ($x in @(Get-ModelsProblems -Models $t.models -Verdicts $script:Verdicts -HasTools ($tools.Count -gt 0))) { & $fail $x } }
 
     if ((Test-HasProp $t 'effort') -and @('low', 'medium', 'high') -notcontains "$($t.effort)") { & $fail 'effort must be low, medium or high' }
     $num = { param($n, [double]$min, [double]$max, [bool]$int)
@@ -140,7 +138,6 @@ function Test-TypeDefinition {
     & $num 'dailyCap' 0 200 $true
     if ((Test-HasProp $t 'capGroup') -and "$($t.capGroup)" -notmatch '^[a-z][a-z0-9.]{0,40}$') { & $fail 'capGroup is not a simple name' }
 
-    $tools = @($t.tools | Where-Object { $null -ne $_ })
     foreach ($x in $tools) {
         $tn = "$x"
         if ($script:NeverTools -contains $tn -or $tn -like 'mcp__*' -or $tn -match '[\(\*]') { & $fail "tool '$tn' can never be allowed" }
@@ -195,16 +192,13 @@ function Get-TypeLimits {
     return [pscustomobject]$o
 }
 
-# The model for a verdict, or $null to skip. '@normal' / '@fallback' read config.json's models.
+# The first model for a verdict, or $null to skip. '@normal' / '@fallback' read config.json's models.
+# The runner itself uses Resolve-TypeCandidates (providers.ps1): the whole ordered list.
 function Resolve-TypeModel {
     param($Type, [string]$Verdict, $Config)
-    if ($script:Verdicts -notcontains $Verdict) { $Verdict = 'unknown' }
-    if (-not (Test-HasProp $Type.models $Verdict)) { return $null }
-    $m = $Type.models.$Verdict
-    if ($null -eq $m) { return $null }
-    if ("$m" -eq '@normal') { return "$($Config.models.normal)" }
-    if ("$m" -eq '@fallback') { return "$($Config.models.fallback)" }
-    return "$m"
+    $c = @(Resolve-TypeCandidates $Type $Verdict $Config)
+    if ($c.Count -eq 0) { return $null }
+    return "$($c[0].Model)"
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -463,6 +457,7 @@ function Get-InitProblems {
 
 # Maps a finished claude session to the runner outcome and the structured output.
 # -Phase analyse / rewrite is the v1 shorthand for the resume types' output keys.
+# = Get-ClaudeStatus (the claude adapter's half) + Complete-AdapterResult (the shared key checks).
 function Get-RunOutcome {
     param($Stream, [string]$Phase = '', [bool]$TimedOut = $false, [bool]$Cancelled = $false, [string]$ErrText = '',
         [string[]]$RequiredKeys = $null, [string[]]$NonEmptyKeys = $null, [string[]]$Tools = @())
@@ -472,6 +467,14 @@ function Get-RunOutcome {
         if ($Phase -eq 'rewrite') { $NonEmptyKeys = @('sections') }
     }
     $RequiredKeys = @($RequiredKeys | Where-Object { $_ }); $NonEmptyKeys = @($NonEmptyKeys | Where-Object { $_ })
+    $s = Get-ClaudeStatus -Stream $Stream -TimedOut $TimedOut -Cancelled $Cancelled -ErrText $ErrText -Tools $Tools
+    return (Complete-AdapterResult -Status $s.Outcome -Text $null -Object $s.Output -RequiredKeys $RequiredKeys -NonEmptyKeys $NonEmptyKeys)
+}
+
+# The claude adapter's status: every session check, and the structured output (or the result text
+# parsed) as an object, before the shared required / non-empty key checks.
+function Get-ClaudeStatus {
+    param($Stream, [bool]$TimedOut = $false, [bool]$Cancelled = $false, [string]$ErrText = '', [string[]]$Tools = @())
     if ($Cancelled) { return @{ Outcome = 'cancelled'; Output = $null } }
     if ($TimedOut) { return @{ Outcome = 'timeout'; Output = $null } }
     $r = $Stream.Result
@@ -491,11 +494,6 @@ function Get-RunOutcome {
     $out = $r.structured_output
     if ($null -eq $out -and $r.result) { try { $out = "$($r.result)" | ConvertFrom-Json } catch { $out = $null } }
     if ($null -eq $out -or $out -isnot [pscustomobject]) { return @{ Outcome = 'invalid_output'; Output = $null } }
-    foreach ($k in $RequiredKeys) { if (-not ($out.PSObject.Properties.Name -contains $k)) { return @{ Outcome = 'invalid_output'; Output = $null } } }
-    foreach ($k in $NonEmptyKeys) {
-        $v = $out.$k
-        if ($null -eq $v -or @($v).Count -lt 1 -or ($v -is [string] -and $v.Trim().Length -eq 0)) { return @{ Outcome = 'invalid_output'; Output = $null } }
-    }
     return @{ Outcome = 'ok'; Output = $out }
 }
 
@@ -513,18 +511,21 @@ function Get-Usage {
 }
 
 # ---------------------------------------------------------------------------------------------------
-# Daily caps: state\daily.json = { day, runs, groups: { <capGroup>: n }, costUsd }. Both lanes write it,
-# always under state\daily.lock.
+# Daily caps: state\daily.json = { day, runs, groups: { <capGroup>: n }, providers: { <provider>: n },
+# costUsd }. Both lanes write it, always under state\daily.lock. providers counts attempts per provider
+# (a fallback to the next provider counts on that provider too); runs and groups count runs.
 
 function Get-LocalDay { param([datetime]$Now = (Get-Date)) return $Now.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
 
 function Read-DailyState {
     param([string]$Path, [string]$Day = (Get-LocalDay))
-    $s = @{ day = $Day; runs = 0; groups = @{}; costUsd = 0.0 }
+    $s = @{ day = $Day; runs = 0; groups = @{}; providers = @{}; costUsd = 0.0 }
     try { $d = [IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { return $s }
     if ($null -eq $d -or "$($d.day)" -ne $Day) { return $s }
     $s.runs = [int]$d.runs
     if ($null -ne $d.costUsd) { $s.costUsd = [double]$d.costUsd }
+    if ($null -ne $d.providers) { foreach ($p in $d.providers.PSObject.Properties) { $s.providers[$p.Name] = [int]$p.Value } }
+    elseif ($s.runs -gt 0) { $s.providers['claude'] = $s.runs }   # older file: every run so far was claude
     if ($null -ne $d.groups) { foreach ($p in $d.groups.PSObject.Properties) { $s.groups[$p.Name] = [int]$p.Value } }
     elseif ($s.runs -gt 0) { $s.groups['resume'] = $s.runs }   # v1 file: every run so far was a resume run
     return $s
@@ -532,7 +533,8 @@ function Read-DailyState {
 
 function Write-DailyState {
     param([string]$Path, [hashtable]$State)
-    $o = [ordered]@{ day = $State.day; runs = [int]$State.runs; groups = $State.groups; costUsd = [Math]::Round([double]$State.costUsd, 6) }
+    $prov = $State.providers; if ($null -eq $prov) { $prov = @{} }
+    $o = [ordered]@{ day = $State.day; runs = [int]$State.runs; groups = $State.groups; providers = $prov; costUsd = [Math]::Round([double]$State.costUsd, 6) }
     [IO.File]::WriteAllText("$Path.tmp", (ConvertTo-Json -InputObject $o -Compress))
     Move-Item -LiteralPath "$Path.tmp" -Destination $Path -Force
 }
@@ -654,8 +656,10 @@ function Test-KitPin {
     return ''
 }
 
-# Environment variables removed before claude starts: no API key, no other provider, no parent session markers.
+# Environment variables removed before any provider starts: no API key (Anthropic, OpenAI, Codex), no
+# parent session markers. Kept: CLAUDE_CONFIG_DIR and CODEX_HOME (where each CLI's login lives).
 function Get-ScrubbedEnvNames {
     param([string[]]$Names)
-    return @($Names | Where-Object { ($_ -match '^(ANTHROPIC_|CLAUDE)') -and $_ -ne 'CLAUDE_CONFIG_DIR' })
+    return @($Names | Where-Object { (($_ -match '^(ANTHROPIC_|CLAUDE)') -and $_ -ne 'CLAUDE_CONFIG_DIR') -or
+            ($_ -match '^(OPENAI_|AZURE_OPENAI_|CODEX_API_KEY$|CODEX_)' -and $_ -ne 'CODEX_HOME') })
 }

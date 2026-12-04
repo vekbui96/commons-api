@@ -8,6 +8,7 @@
     powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -SelfTest
     powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -BinOnly
+    powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -BinOnly -SelfTest
     powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -Remove
 
   Install: creates <Root>\{bin,queue,out,work,state,logs} with a tight, protected ACL before any
@@ -34,6 +35,10 @@
   (so the tools, MCP and apiKeySource checks passed), the claude token was reduced and the work dir
   is gone. Each counts one run toward its type's daily cap.
   -BinOnly: re-copy bin\ (scripts, config, types) and nothing else.
+  -BinOnly -SelfTest: re-copy bin\, then the self-test on -Lane (default both); if any check fails,
+  bin\ is restored from bin.prev\ (the bin\ that was there before) and the script stops with an error.
+  Copy-Bin refuses a config.json whose providers block is invalid (unknown provider, bad cap, an
+  ollama baseUrl that is not loopback / LAN / tailnet, a codex exe that is not an absolute .exe).
   -Remove: unregister both tasks and delete <Root> (transient files only; jobs live in commons.db).
 #>
 param(
@@ -115,7 +120,9 @@ function Get-TypeFolders {
 
 function Copy-Bin {
     $types = Get-TypeFolders
-    $null = [IO.File]::ReadAllText((Join-Path $Here 'config.json')) | ConvertFrom-Json
+    $cfg = [IO.File]::ReadAllText((Join-Path $Here 'config.json')) | ConvertFrom-Json
+    $provProblems = @(Test-ProviderConfig $cfg)
+    if ($provProblems.Count) { throw ("config.json providers refused:`n  " + ($provProblems -join "`n  ")) }
     # The launcher is the loop kit's, pinned by hash: refuse to install a hand-edited LowRights.cs.
     $pin = Test-KitPin $Here
     if ($pin) { throw "launcher pin: $pin (resync with the kit's sync-kit.ps1, never edit by hand)" }
@@ -126,7 +133,7 @@ function Copy-Bin {
         Copy-Item -Path (Join-Path $Bin '*') -Destination $BinPrev -Recurse -Force
     }
     Set-BinAcl $Bin
-    $want = @('run-job.ps1', 'lib.ps1', 'LowRights.cs', 'kit.lock.json', 'verify-kit.ps1', 'config.json', 'types')
+    $want = @('run-job.ps1', 'lib.ps1', 'providers.ps1', 'LowRights.cs', 'kit.lock.json', 'verify-kit.ps1', 'config.json', 'types')
     foreach ($f in @($want | Where-Object { $_ -ne 'types' })) { Copy-Item -LiteralPath (Join-Path $Here $f) -Destination $Bin -Force }
     $tDir = Join-Path $Bin 'types'
     New-Item -ItemType Directory -Path $tDir -Force | Out-Null
@@ -144,6 +151,18 @@ function Copy-Bin {
     $pin = Test-KitPin $Bin
     if ($pin) { throw "installed launcher pin: $pin" }
     Write-Host "copied the runner and $($types.Count) job type(s) to $Bin ($((@($types.Keys) | Sort-Object) -join ', '))"
+    $on = @($script:Providers | ForEach-Object { $s = Get-ProviderSettings $cfg $_; "$_=$(if ($s.enabled -eq $true) { 'on' } else { 'off' })" })
+    Write-Host "providers: $($on -join ', ')"
+}
+
+# Puts bin.prev\ back as bin\ (after a failed -BinOnly -SelfTest).
+function Restore-BinPrev {
+    if (-not (Test-Path -LiteralPath (Join-Path $BinPrev 'run-job.ps1'))) { throw "no $BinPrev to restore from; bin\ left as is" }
+    Get-ChildItem -LiteralPath $Bin | Remove-Item -Recurse -Force
+    Copy-Item -Path (Join-Path $BinPrev '*') -Destination $Bin -Recurse -Force
+    $pin = Test-KitPin $Bin
+    if ($pin) { throw "restored bin\ fails its launcher pin: $pin" }
+    Write-Host "restored $Bin from $BinPrev"
 }
 
 # Ve (unelevated, from the hub) must be able to start the background task: read + execute on it.
@@ -264,11 +283,25 @@ function Invoke-SelfTestBackground {
             'claude token reduced (Medium, standard privileges)'             = (Test-TokenReduced "$($r.tokenState)")
             'work dir removed'                                               = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
             'v2 result on the background lane'                               = ($r.version -eq 2 -and "$($r.lane)" -eq 'background' -and "$($r.type)" -eq 'runner.ping')
+            'provider claude (through the provider layer)'                   = ("$($r.provider)" -eq 'claude')
             'ping answered'                                                  = ("$($r.output.reply)" -match '(?i)^\s*ping\s*$')
         }) 'background'
 }
 
-if ($BinOnly) { Copy-Bin; return }
+if ($BinOnly) {
+    Copy-Bin
+    if (-not $SelfTest) { return }
+    try {
+        if ($Lane -ne 'background') { Invoke-SelfTestInteractive }
+        if ($Lane -ne 'interactive') { Invoke-SelfTestBackground }
+    } catch {
+        Write-Host "self-test failed: $($_.Exception.Message)"
+        Restore-BinPrev
+        throw 'the new bin\ was rolled back to bin.prev\'
+    }
+    Write-Host 'new bin\ in place and self-tested'
+    return
+}
 if ($SelfTest) {
     if ($Lane -ne 'background') { Invoke-SelfTestInteractive }
     if ($Lane -ne 'interactive') { Invoke-SelfTestBackground }

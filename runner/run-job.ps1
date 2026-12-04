@@ -6,10 +6,14 @@
     background   \AI\runner-background        (the hub starts it; hub types, the self-test type)
   Drains the lane's run files from <Root>\queue (commons: queue\*.json; other callers:
   queue\<caller>\*.json), highest priority first, then oldest. For each: claims it, checks the type,
-  the plan budget, the type's daily cap and the global notional ceiling, runs ONE `claude -p` under a
-  reduced token on Ve's Claude Max login with the type's fixed prompt, schema and tool allowlist,
-  writes out\[<caller>\]<runId>.json and deletes the run's work dir. Then waits up to GraceSeconds for
-  the next run file before exiting. Never opens commons.db. Logs carry metadata only.
+  the plan budget, the type's daily cap and the global notional ceiling, picks the first enabled
+  provider candidate for the verdict (claude, codex or ollama; providers.ps1) under its own daily cap,
+  and runs it ONCE through that provider's adapter: claude -p (or codex exec) under a reduced token on
+  Ve's own login, or an ollama /api/chat call, always with the type's fixed prompt, schema and tool
+  allowlist. A provider that is unavailable (not installed, not signed in, unreachable, out of
+  allowance) hands over to the next candidate. Writes out\[<caller>\]<runId>.json and deletes the
+  run's work dir. Then waits up to GraceSeconds for the next run file before exiting. Never opens
+  commons.db. Logs carry metadata only.
 
   Design: D:\projects\plans\2026-12-02-server-architecture\phase4\ai-runner.md
 
@@ -19,6 +23,10 @@
   Tests only: start claude with this process's token instead of the reduced one.
 .PARAMETER ClaudePrefix
   Tests only: arguments put before claude's own (e.g. a fake claude script run by node.exe).
+.PARAMETER CodexExe
+  Tests only: the codex executable (default: config.json providers.codex.exe).
+.PARAMETER CodexPrefix
+  Tests only: arguments put before codex's own (e.g. a fake codex script run by node.exe).
 .PARAMETER ConfigPath
   Tests only: another config.json (default: the one next to this script).
 .PARAMETER TypesPath
@@ -28,6 +36,8 @@ param(
     [string]$Root = 'D:\services\resume-ai',
     [string]$ClaudeExe = (Join-Path $env:USERPROFILE '.local\bin\claude.exe'),
     [string[]]$ClaudePrefix = @(),
+    [string]$CodexExe = '',
+    [string[]]$CodexPrefix = @(),
     [switch]$Direct,
     [ValidateSet('interactive', 'background')][string]$Lane = 'interactive',
     [int]$GraceSeconds = -1,
@@ -102,14 +112,17 @@ try {
         if ($launcherProblem) { Write-Log "launcher refused: $launcherProblem" }
     }
 
-    function Start-Claude {
-        param([string[]]$ClaudeArgs, [string]$WorkDir, [string]$StdIn, [string]$StdOut, [string]$StdErr, [string]$CancelPath, [int]$TimeoutSec)
-        $argString = Join-CmdArgs (@($ClaudePrefix) + @($ClaudeArgs))
+    foreach ($pr in @(Test-ProviderConfig $Config)) { Write-Log "provider config refused (provider treated as off): $pr" }
+
+    # Starts one provider process (claude or codex) under the reduced token, or directly with -Direct.
+    function Start-Reduced {
+        param([string]$Exe, [string[]]$Prefix, [string[]]$ArgList, [string]$WorkDir, [string]$StdIn, [string]$StdOut, [string]$StdErr, [string]$CancelPath, [int]$TimeoutSec)
+        $argString = Join-CmdArgs (@($Prefix) + @($ArgList))
         $r = @{ TimedOut = $false; Cancelled = $false; ExitCode = $null; Token = '' }
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         if ($Direct) {
             $psi = New-Object Diagnostics.ProcessStartInfo
-            $psi.FileName = $ClaudeExe; $psi.Arguments = $argString; $psi.WorkingDirectory = $WorkDir
+            $psi.FileName = $Exe; $psi.Arguments = $argString; $psi.WorkingDirectory = $WorkDir
             $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
             $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
             $psi.StandardOutputEncoding = $utf8; $psi.StandardErrorEncoding = $utf8
@@ -127,9 +140,9 @@ try {
             return $r
         }
         if ($launcherProblem) { throw "TOKEN_NOT_REDUCED launcher refused: $launcherProblem" }
-        $cmdLine = (ConvertTo-CmdArg $ClaudeExe) + ' ' + $argString
+        $cmdLine = (ConvertTo-CmdArg $Exe) + ' ' + $argString
         # Start creates the child SUSPENDED and resumes it only if its own token passes the kit's check.
-        try { $s = [InnovationLoopLowRights]::Start($ClaudeExe, $cmdLine, $WorkDir, $StdIn, $StdOut, $StdErr) -split '\|', 3 }
+        try { $s = [InnovationLoopLowRights]::Start($Exe, $cmdLine, $WorkDir, $StdIn, $StdOut, $StdErr) -split '\|', 3 }
         catch { throw "TOKEN_NOT_REDUCED $($_.Exception.Message)" }
         $childPid = [int]$s[0]; $h = [long]$s[1]
         try {
@@ -160,6 +173,109 @@ try {
         return $null
     }
 
+    # The claude adapter: today's claude -p path, flag for flag.
+    function Invoke-ClaudeAdapter {
+        param($Cand, $Type, $Limits, [string]$Work, [string]$InputPath, [string]$CancelPath)
+        $a = New-AdapterResult 'claude' $Cand.Model
+        $tools = @($Type.toolList)
+        $claudeArgs = Get-ClaudeArgs -Config $Limits -Model $Cand.Model -PromptFile $Type.promptPath -SchemaJson (Get-CompactSchema $Type.schemaPath) -Tools $tools
+        $outPath = Join-Path $Work 'stdout.jsonl'; $errPath = Join-Path $Work 'stderr.txt'
+        $p = Start-Reduced -Exe $ClaudeExe -Prefix $ClaudePrefix -ArgList $claudeArgs -WorkDir $Work -StdIn $InputPath -StdOut $outPath -StdErr $errPath `
+            -CancelPath $CancelPath -TimeoutSec ([int]([double]$Limits.timeoutMinutes * 60))
+        $a.TokenState = $p.Token
+        $lines = @(); if (Test-Path -LiteralPath $outPath) { $lines = [IO.File]::ReadAllLines($outPath, $utf8) }
+        $errText = ''; if (Test-Path -LiteralPath $errPath) { $errText = [IO.File]::ReadAllText($errPath, $utf8) }
+        $stream = Read-ClaudeStream $lines
+        $s = Get-ClaudeStatus -Stream $stream -TimedOut $p.TimedOut -Cancelled $p.Cancelled -ErrText $errText -Tools $tools
+        $a.Status = $s.Outcome; $a.Object = $s.Output
+        if ($stream.Result) {
+            $a.Turns = [int]$stream.Result.num_turns; $a.Usage = Get-Usage $stream.Result
+            if ($stream.Result.usage) { $a.CacheRead = [int]$stream.Result.usage.cache_read_input_tokens; $a.CacheWrite = [int]$stream.Result.usage.cache_creation_input_tokens }
+        }
+        if ($stream.Init -and $stream.Init.model) { $a.Model = "$($stream.Init.model)" }
+        $a.ToolCounts = Get-ToolCounts $stream
+        $a.FiveHour = $stream.FiveHourUtil; $a.SevenDay = $stream.SevenDayUtil
+        if ($tools.Count -gt 0) { $a.Sources = Get-RunSources $stream }
+        $a.RateLimitLines = @($stream.RateLimitLines)
+        if ($s.Outcome -eq 'runner_misconfigured') { $a.Log = "misconfigured: $((Get-InitProblems -Init $stream.Init -Tools $tools) -join ', ')" }
+        if ($s.Outcome -eq 'runner_failed' -and -not $stream.Result) { $a.Log = "claude exit $($p.ExitCode), no result event (stderr $($errText.Length) chars, not logged)" }
+        return $a
+    }
+
+    # The codex adapter: codex exec on Ve's ChatGPT sign-in, under the same reduced token, in an empty
+    # per-run dir, read-only sandbox, approvals never, no web search, no MCP, JSON events parsed. Tool-less
+    # types only. Disabled by default; never called live until plan step 2.
+    function Invoke-CodexAdapter {
+        param($Cand, $Type, $Limits, [string]$Work, [string]$InputPath, [string]$CancelPath)
+        $a = New-AdapterResult 'codex' $Cand.Model
+        $set = Get-ProviderSettings $Config 'codex'
+        $exe = $(if ($CodexExe) { $CodexExe } else { "$($set.exe)" })
+        if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { $a.Status = 'provider_unavailable'; $a.Warnings = @('codex_not_installed'); return $a }
+        $codexHome = $(if ("$($set.home)") { "$($set.home)" } else { Join-Path $env:USERPROFILE '.codex' })
+        $authText = $null
+        try { $authText = [IO.File]::ReadAllText((Join-Path $codexHome 'auth.json')) } catch { }
+        $auth = Test-CodexAuth $authText
+        $authText = $null
+        if ($auth -eq 'api_key') { $a.Status = 'runner_misconfigured'; $a.Warnings = @('codex_api_key'); $a.Log = 'misconfigured: codex is set up with an API key, not the ChatGPT sign-in'; return $a }
+        if ($auth -ne 'ok') { $a.Status = 'provider_unavailable'; $a.Warnings = @('codex_not_logged_in'); return $a }
+        $cwd = Join-Path $Work 'codex'
+        New-Item -ItemType Directory -Path $cwd -Force | Out-Null
+        $schemaPath = Join-Path $Work 'schema.json'
+        [IO.File]::WriteAllText($schemaPath, (Get-CompactSchema $Type.schemaPath), $utf8)
+        $promptPath = Join-Path $Work 'codex-input.txt'
+        [IO.File]::WriteAllText($promptPath, (New-CodexPrompt -SystemPrompt ([IO.File]::ReadAllText($Type.promptPath, $utf8)) -InputText ([IO.File]::ReadAllText($InputPath, $utf8))), $utf8)
+        $codexArgs = Get-CodexArgs -Model $Cand.Model -Effort "$($Limits.effort)" -WorkDir $cwd -SchemaPath $schemaPath -Tools @($Type.toolList)
+        $outPath = Join-Path $Work 'codex-stdout.jsonl'; $errPath = Join-Path $Work 'codex-stderr.txt'
+        $hadHome = Test-Path env:CODEX_HOME; $oldHome = $env:CODEX_HOME
+        $env:CODEX_HOME = $codexHome
+        try {
+            $p = Start-Reduced -Exe $exe -Prefix $CodexPrefix -ArgList $codexArgs -WorkDir $cwd -StdIn $promptPath -StdOut $outPath -StdErr $errPath `
+                -CancelPath $CancelPath -TimeoutSec ([int]([double]$Limits.timeoutMinutes * 60))
+        } finally { if ($hadHome) { $env:CODEX_HOME = $oldHome } else { Remove-Item env:CODEX_HOME -ErrorAction SilentlyContinue } }
+        $a.TokenState = $p.Token
+        $lines = @(); if (Test-Path -LiteralPath $outPath) { $lines = [IO.File]::ReadAllLines($outPath, $utf8) }
+        $errText = ''; if (Test-Path -LiteralPath $errPath) { $errText = [IO.File]::ReadAllText($errPath, $utf8) }
+        $stream = Read-CodexStream $lines
+        $s = Get-CodexStatus -Stream $stream -TimedOut $p.TimedOut -Cancelled $p.Cancelled -ErrText $errText
+        $a.Status = $s.Status; $a.Text = $s.Text; $a.Warnings = @($s.Warnings)
+        $a.Turns = [int]$stream.Completed
+        $a.Usage = @{ inputTokens = [int]$stream.Usage.inputTokens; outputTokens = [int]$stream.Usage.outputTokens; costUsdNotional = 0 }
+        $a.CacheRead = [int]$stream.Usage.cachedInputTokens
+        if ($s.Status -eq 'runner_misconfigured') { $a.Log = "misconfigured: codex used $(@($stream.ToolItems) -join ', ')" }
+        if ($s.Status -eq 'runner_failed') { $a.Log = "codex exit $($p.ExitCode), no usable turn (stderr $($errText.Length) chars, not logged)" }
+        return $a
+    }
+
+    # The ollama adapter: one /api/chat call with format = the type's schema, no tools, a deadline.
+    # Disabled by default; the GPU node later (plan step 3).
+    function Invoke-OllamaAdapter {
+        param($Cand, $Type, $Limits, [string]$Work, [string]$InputPath, [string]$CancelPath)
+        $a = New-AdapterResult 'ollama' $Cand.Model
+        $set = Get-ProviderSettings $Config 'ollama'
+        $a.TokenState = 'n/a (http)'
+        $body = New-OllamaBody -Model $Cand.Model -SystemPrompt ([IO.File]::ReadAllText($Type.promptPath, $utf8)) -InputText ([IO.File]::ReadAllText($InputPath, $utf8)) `
+            -SchemaJson (Get-CompactSchema $Type.schemaPath) -NumCtx ([int]$set.numCtx) -KeepAlive "$($set.keepAlive)"
+        $h = Invoke-OllamaChat -BaseUrl "$($set.baseUrl)" -Body $body -TimeoutSec ([int]([double]$Limits.timeoutMinutes * 60)) -CancelPath $CancelPath
+        if ($h.Cancelled) { $a.Status = 'cancelled'; return $a }
+        if ($h.TimedOut) { $a.Status = 'timeout'; return $a }
+        if ($h.Unreachable) { $a.Status = 'provider_unavailable'; $a.Warnings = @('ollama_unreachable'); return $a }
+        $r = Read-OllamaReply -StatusCode $h.StatusCode -Body $h.Body
+        $a.Status = $r.Status; $a.Text = $r.Text; $a.Usage = $r.Usage; $a.Warnings = @($r.Warnings); $a.Turns = 1
+        if ($r.Model) { $a.Model = $r.Model }
+        if ($r.Status -eq 'runner_failed') { $a.Log = "ollama http $($h.StatusCode), no usable reply (body not logged)" }
+        return $a
+    }
+
+    function Invoke-Adapter {
+        param($Cand, $Type, $Limits, [string]$Work, [string]$InputPath, [string]$CancelPath)
+        switch ($Cand.Provider) {
+            'claude' { return (Invoke-ClaudeAdapter $Cand $Type $Limits $Work $InputPath $CancelPath) }
+            'codex' { return (Invoke-CodexAdapter $Cand $Type $Limits $Work $InputPath $CancelPath) }
+            'ollama' { return (Invoke-OllamaAdapter $Cand $Type $Limits $Work $InputPath $CancelPath) }
+        }
+        throw "no adapter for provider $($Cand.Provider)"
+    }
+
     function Invoke-Run {
         param($Entry)
         $File = $Entry.File
@@ -182,7 +298,7 @@ try {
         $res = [ordered]@{ version = $version; runId = $runId; jobId = ''; phase = 'analyse'; type = $null; outcome = 'runner_failed'; started = $false
             model = $null; durationMs = 0; turns = 0; usage = @{ inputTokens = 0; outputTokens = 0; costUsdNotional = 0 }
             output = $null; tokenState = $null; budget = $null; warnings = @() }
-        $meta = @{ priority = $null; lane = $Lane; cacheRead = 0; cacheWrite = 0; tools = [ordered]@{}; fiveHour = $null; sevenDay = $null; key = $null; sources = $null }
+        $meta = @{ priority = $null; lane = $Lane; cacheRead = 0; cacheWrite = 0; tools = [ordered]@{}; fiveHour = $null; sevenDay = $null; key = $null; sources = $null; provider = $null }
         try {
             $check = ConvertTo-RunJob -Text ([IO.File]::ReadAllText((Join-Path $work 'job.json'), $utf8)) -Caller $caller -Types $Types
             if (-not $check.Ok) { $res.outcome = 'invalid_job'; Write-Log "run $runId invalid: $($check.Reason)"; return }
@@ -207,59 +323,97 @@ try {
             $res.budget = $verdict
             $dailyPath = Join-Path $Dirs.state 'daily.json'
             $dailyLock = Join-Path $Dirs.state 'daily.lock'
-            if ($verdict -eq 'hold') { $res.outcome = 'budget_hold'; return }
-            $model = Resolve-TypeModel $type $verdict $Config
-            if (-not $model) { $res.outcome = 'budget_skip'; $res.warnings = @("verdict_$verdict"); return }
+            # The type's candidates for this verdict (the verdict gates claude only: on hold only
+            # non-claude candidates remain, and a type without any gets budget_hold as before).
+            $cands = @(Resolve-TypeCandidates $type $verdict $Config)
+            if ($cands.Count -eq 0) {
+                if ($verdict -eq 'hold') { $res.outcome = 'budget_hold'; return }
+                $res.outcome = 'budget_skip'; $res.warnings = @("verdict_$verdict"); return
+            }
+            $warn = New-Object System.Collections.Generic.List[string]
+            $pick = Select-ProviderCandidates $cands $Config
+            foreach ($w in @($pick.Warnings)) { $warn.Add($w) }
+            $cands = @($pick.Enabled)
+            if ($cands.Count -eq 0) { $res.outcome = 'provider_off'; $res.warnings = @($warn); return }
             $capWhy = Test-DailyCaps -State (Read-DailyState $dailyPath) -Group $limits.capGroup -Cap ([int]$limits.dailyCap) -Lane $Lane -Ceiling $Ceiling -BackgroundShare $BgShare
             if ($capWhy) { $res.outcome = 'daily_cap'; $res.warnings = @($capWhy); return }
             if (Test-Path -LiteralPath $cancelPath) { $res.outcome = 'cancelled'; return }
 
-            $res.model = $model
+            $res.model = $cands[0].Model; $meta.provider = $cands[0].Provider
             $inputPath = Join-Path $work 'input.txt'
             $fields = @($type.input | ForEach-Object { "$($_.name)" })
             $header = $(if ("$($type.header)" -eq 'resume') { 'resume' } else { 'type' })
             [IO.File]::WriteAllText($inputPath, (New-InputText -Run $run -Nonce (New-Nonce) -Fields $fields -Header $header), $utf8)
-            $tools = @($type.toolList)
-            $claudeArgs = Get-ClaudeArgs -Config $limits -Model $model -PromptFile $type.promptPath -SchemaJson (Get-CompactSchema $type.schemaPath) -Tools $tools
-            $outPath = Join-Path $work 'stdout.jsonl'; $errPath = Join-Path $work 'stderr.txt'
-            # No proven launcher, no claude (and no cap spent).
-            if ($launcherProblem) { $res.outcome = 'runner_misconfigured'; Write-Log "run ${runId}: refused, launcher not usable"; return }
-            # Reserve the run under the lock (the other lane may be checking the same counters).
-            $capWhy = Invoke-WithFileLock $dailyLock {
+            # No proven launcher, no claude or codex (and no cap spent).
+            if ($launcherProblem -and $script:ProviderNeedsLauncher[$cands[0].Provider]) { $res.outcome = 'runner_misconfigured'; Write-Log "run ${runId}: refused, launcher not usable"; return }
+            # Reserve the run under the lock (the other lane may be checking the same counters): the type's
+            # cap and the global ceiling once, then the first candidate whose provider is under its own cap.
+            $resv = Invoke-WithFileLock $dailyLock {
                 $s = Read-DailyState $dailyPath
                 $why = Test-DailyCaps -State $s -Group $limits.capGroup -Cap ([int]$limits.dailyCap) -Lane $Lane -Ceiling $Ceiling -BackgroundShare $BgShare
+                $idx = -1; $skipped = @()
                 if (-not $why) {
-                    $s.runs++
-                    if ($s.groups.ContainsKey($limits.capGroup)) { $s.groups[$limits.capGroup]++ } else { $s.groups[$limits.capGroup] = 1 }
-                    Write-DailyState $dailyPath $s
+                    for ($i = 0; $i -lt $cands.Count; $i++) {
+                        $pn = $cands[$i].Provider
+                        if (Test-ProviderCap $s $pn (Get-ProviderCap $Config $pn)) { if ($skipped -notcontains "${pn}_cap") { $skipped += "${pn}_cap" }; continue }
+                        $idx = $i; break
+                    }
+                    if ($idx -lt 0) { $why = 'provider_cap' }
+                    else {
+                        $s.runs++
+                        if ($s.groups.ContainsKey($limits.capGroup)) { $s.groups[$limits.capGroup]++ } else { $s.groups[$limits.capGroup] = 1 }
+                        $pn = $cands[$idx].Provider
+                        if ($s.providers.ContainsKey($pn)) { $s.providers[$pn]++ } else { $s.providers[$pn] = 1 }
+                        Write-DailyState $dailyPath $s
+                    }
                 }
-                $why
+                @{ Why = $why; Index = $idx; Skipped = $skipped }
             }
-            if ($capWhy) { $res.outcome = 'daily_cap'; $res.warnings = @($capWhy); return }
+            foreach ($w in @($resv.Skipped)) { $warn.Add($w) }
+            if ($resv.Why) { $res.outcome = 'daily_cap'; $res.warnings = @(@($resv.Why) + @($warn)); return }
             $res.started = $true
-            $p = Start-Claude -ClaudeArgs $claudeArgs -WorkDir $work -StdIn $inputPath -StdOut $outPath -StdErr $errPath `
-                -CancelPath $cancelPath -TimeoutSec ([int]([double]$limits.timeoutMinutes * 60))
-            $res.tokenState = $p.Token
-            $lines = @(); if (Test-Path -LiteralPath $outPath) { $lines = [IO.File]::ReadAllLines($outPath, $utf8) }
-            $errText = ''; if (Test-Path -LiteralPath $errPath) { $errText = [IO.File]::ReadAllText($errPath, $utf8) }
-            $stream = Read-ClaudeStream $lines
-            $o = Get-RunOutcome -Stream $stream -TimedOut $p.TimedOut -Cancelled $p.Cancelled -ErrText $errText `
-                -RequiredKeys @($type.requiredKeys) -NonEmptyKeys @($type.nonEmptyKeys) -Tools $tools
-            $res.outcome = $o.Outcome
-            $res.output = $o.Output
-            if ($stream.Result) {
-                $res.turns = [int]$stream.Result.num_turns; $res.usage = Get-Usage $stream.Result
-                if ($stream.Result.usage) { $meta.cacheRead = [int]$stream.Result.usage.cache_read_input_tokens; $meta.cacheWrite = [int]$stream.Result.usage.cache_creation_input_tokens }
+            $i = [int]$resv.Index
+            while ($true) {
+                $cand = $cands[$i]
+                $res.model = $cand.Model; $meta.provider = $cand.Provider
+                if ($launcherProblem -and $script:ProviderNeedsLauncher[$cand.Provider]) { $res.outcome = 'runner_misconfigured'; Write-Log "run ${runId}: refused, launcher not usable"; break }
+                $a = Invoke-Adapter $cand $type $limits $work $inputPath $cancelPath
+                $res.tokenState = $a.TokenState
+                $o = Complete-AdapterResult -Status $a.Status -Text $a.Text -Object $a.Object -RequiredKeys @($type.requiredKeys) -NonEmptyKeys @($type.nonEmptyKeys)
+                $res.outcome = $o.Outcome
+                $res.output = $o.Output
+                $res.turns = [int]$a.Turns; $res.usage = $a.Usage
+                if ($a.Model) { $res.model = $a.Model }
+                $meta.cacheRead = $a.CacheRead; $meta.cacheWrite = $a.CacheWrite; $meta.tools = $a.ToolCounts
+                $meta.fiveHour = $a.FiveHour; $meta.sevenDay = $a.SevenDay
+                if ($a.Sources) { $meta.sources = $a.Sources }
+                foreach ($w in @($a.Warnings)) { $warn.Add($w) }
+                if (@($a.RateLimitLines).Count -gt 0) {
+                    try { [IO.File]::WriteAllText((Join-Path $Dirs.ratelimit "$runId.jsonl"), ((@($a.RateLimitLines) -join "`n") + "`n"), $utf8) } catch { }
+                }
+                if ($a.Log) { Write-Log "run $runId $($cand.Provider) $($a.Log)" }
+                if ($o.Outcome -ne 'provider_unavailable') { break }
+                # Unavailable (not installed, not signed in, unreachable, out of allowance): the next
+                # candidate whose provider is under its cap, counted on that provider.
+                $from = $i
+                $next = Invoke-WithFileLock $dailyLock {
+                    $s = Read-DailyState $dailyPath
+                    $n = -1
+                    for ($j = $from + 1; $j -lt $cands.Count; $j++) {
+                        $pn = $cands[$j].Provider
+                        if (Test-ProviderCap $s $pn (Get-ProviderCap $Config $pn)) { continue }
+                        $n = $j
+                        if ($s.providers.ContainsKey($pn)) { $s.providers[$pn]++ } else { $s.providers[$pn] = 1 }
+                        Write-DailyState $dailyPath $s
+                        break
+                    }
+                    $n
+                }
+                if ([int]$next -lt 0) { break }
+                $warn.Add("fallback:$($cand.Provider)>$($cands[[int]$next].Provider)")
+                $i = [int]$next
             }
-            if ($stream.Init -and $stream.Init.model) { $res.model = "$($stream.Init.model)" }
-            $meta.tools = Get-ToolCounts $stream
-            $meta.fiveHour = $stream.FiveHourUtil; $meta.sevenDay = $stream.SevenDayUtil
-            if ($tools.Count -gt 0) { $meta.sources = Get-RunSources $stream }
-            if (@($stream.RateLimitLines).Count -gt 0) {
-                try { [IO.File]::WriteAllText((Join-Path $Dirs.ratelimit "$runId.jsonl"), ((@($stream.RateLimitLines) -join "`n") + "`n"), $utf8) } catch { }
-            }
-            if ($o.Outcome -eq 'runner_misconfigured') { Write-Log "run $runId misconfigured: $((Get-InitProblems -Init $stream.Init -Tools $tools) -join ', ')" }
-            if ($o.Outcome -eq 'runner_failed' -and -not $stream.Result) { Write-Log "run ${runId}: claude exit $($p.ExitCode), no result event (stderr $($errText.Length) chars, not logged)" }
+            $res.warnings = @($warn)
         } catch {
             $msg = "$($_.Exception.Message)"
             if ($msg -like 'TOKEN_NOT_REDUCED*') { $res.outcome = 'runner_misconfigured'; Write-Log "run ${runId}: refused to run claude without a reduced token ($($msg.Substring(18).Trim()))" }
@@ -273,7 +427,7 @@ try {
             $outObj = $res
             if ($res.version -ge 2) {
                 $outObj = [ordered]@{ version = 2; runId = $runId; type = $res.type; idempotencyKey = $meta.key; caller = $caller; lane = $Lane
-                    outcome = $res.outcome; started = $res.started; model = $res.model; durationMs = $res.durationMs; turns = $res.turns
+                    outcome = $res.outcome; started = $res.started; provider = $meta.provider; model = $res.model; durationMs = $res.durationMs; turns = $res.turns
                     usage = $res.usage; output = $res.output; tokenState = $res.tokenState; budget = $res.budget; warnings = @($res.warnings) }
                 if ($res.jobId) { $outObj.jobId = $res.jobId }
                 if ($meta.sources) { $outObj.sources = $meta.sources }
@@ -283,10 +437,10 @@ try {
             Move-Item -LiteralPath "$outFile.tmp" -Destination $outFile -Force
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $cancelPath -Force -ErrorAction SilentlyContinue
-            Write-Log "run $runId caller $caller type $($res.type) job $($res.jobId) phase $($res.phase) outcome $($res.outcome) model $($res.model) started $($res.started) ms $($res.durationMs) turns $($res.turns)"
+            Write-Log "run $runId caller $caller type $($res.type) job $($res.jobId) phase $($res.phase) outcome $($res.outcome) provider $($meta.provider) model $($res.model) started $($res.started) ms $($res.durationMs) turns $($res.turns)"
             $pct = { param($u) if ($null -eq $u) { $null } else { [Math]::Round([double]$u * 100, 1) } }
             $usage = [ordered]@{ ts = (Get-Date).ToString('o'); runId = $runId; jobId = $res.jobId; phase = $res.phase; outcome = $res.outcome
-                started = $res.started; model = $res.model; budget = $res.budget; durationMs = $res.durationMs; turns = $res.turns
+                started = $res.started; provider = $meta.provider; model = $res.model; budget = $res.budget; durationMs = $res.durationMs; turns = $res.turns
                 inputTokens = $res.usage.inputTokens; outputTokens = $res.usage.outputTokens; costUsdNotional = $res.usage.costUsdNotional
                 type = $res.type; caller = $caller; lane = $Lane; priority = $meta.priority; verdict = $res.budget; queuedMs = $queuedMs
                 cacheReadTokens = $meta.cacheRead; cacheWriteTokens = $meta.cacheWrite; toolCalls = $meta.tools

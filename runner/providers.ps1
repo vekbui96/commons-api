@@ -1,0 +1,410 @@
+<#
+.SYNOPSIS
+  The runner's provider layer: which model families a job type may name, the providers block in
+  config.json, per-provider daily caps, and the pure halves of the codex and ollama adapters.
+  Dot-sourced by lib.ps1 (so by run-job.ps1, install-runner.ps1 and the tests). Windows PowerShell 5.1
+  and pwsh 7 compatible. Keep this file ASCII.
+
+  A type.json `models` entry is `provider:model` (claude:sonnet, codex:<model>, ollama:qwen3.5:4b) or a
+  bare name, which means claude (so every type written before this layer is unchanged). An entry may be
+  one spec, null, or an ordered list of specs: the runner uses the first whose provider is enabled and
+  under its daily cap, and moves down the list when a provider is unavailable (not installed, not
+  signed in, unreachable, out of allowance). The plan-budget verdict gates claude only.
+
+  Every provider is tool-less except claude with the WebSearch/WebFetch menu: a type with tools may
+  name claude models only. Plan: D:\projects\plans\2026-12-04-multi-provider-ai\README.md
+#>
+
+$script:Providers = @('claude', 'codex', 'ollama')
+# Bare names keep the pre-provider rule (a claude-* id or @normal/@fallback); claude:<x> also takes the aliases.
+$script:BareClaudePattern = '^(@normal|@fallback|claude-[a-z0-9][a-z0-9.-]{1,60})$'
+$script:ProviderModelPatterns = @{
+    claude = '^(claude-[a-z0-9][a-z0-9.-]{1,60}|opus|sonnet|haiku)$'
+    codex  = '^[a-z0-9][a-z0-9._-]{0,60}$'
+    ollama = '^[a-z0-9][a-z0-9._/-]{0,80}(:[a-z0-9][a-z0-9._-]{0,40})?$'
+}
+# Providers started as a process under the reduced token (the loop kit's launcher); ollama is an HTTP call.
+$script:ProviderNeedsLauncher = @{ claude = $true; codex = $true; ollama = $false }
+# Defaults for anything config.json's providers block leaves out. dailyRuns 0 = no provider cap.
+$script:ProviderDefaults = @{
+    claude = [ordered]@{ enabled = $true; dailyRuns = 0 }
+    codex  = [ordered]@{ enabled = $false; dailyRuns = 20; exe = ''; home = '' }
+    ollama = [ordered]@{ enabled = $false; dailyRuns = 50; baseUrl = ''; numCtx = 8192; keepAlive = '5m' }
+}
+$script:MaxModelChoices = 4
+# codex exec --json items a tool-less run may show. Anything else (command_execution, file_change,
+# mcp_tool_call, web_search, or a kind this list does not know yet) refuses the run.
+$script:CodexQuietItems = @('agent_message', 'reasoning', 'todo_list', 'error')
+
+# ---------------------------------------------------------------------------------------------------
+# Model specs
+
+# 'codex:gpt-x' -> @{ Provider = 'codex'; Model = 'gpt-x'; Spec; Bare = $false }. A bare name is claude.
+# Splits on the first ':' only, so ollama tags (qwen3.5:4b) stay in the model.
+function ConvertTo-ModelSpec {
+    param([AllowNull()][AllowEmptyString()][string]$Spec)
+    if ([string]::IsNullOrWhiteSpace($Spec)) { return $null }
+    $s = $Spec.Trim()
+    $i = $s.IndexOf(':')
+    if ($i -lt 0 -or $s.StartsWith('@')) { return @{ Provider = 'claude'; Model = $s; Spec = $s; Bare = $true } }
+    return @{ Provider = $s.Substring(0, $i); Model = $s.Substring($i + 1); Spec = $s; Bare = $false }
+}
+
+# '' when the spec names a known provider and a well-formed model, else the reason.
+function Test-ModelSpec {
+    param([AllowNull()][AllowEmptyString()][string]$Spec)
+    $x = ConvertTo-ModelSpec $Spec
+    if ($null -eq $x) { return 'is empty' }
+    if ($x.Bare) { if ($x.Model -cnotmatch $script:BareClaudePattern) { return "'$Spec' is not a claude model (use provider:model for others)" }; return '' }
+    if ($script:Providers -notcontains $x.Provider) { return "'$Spec' names an unknown provider '$($x.Provider)' ($($script:Providers -join ', '))" }
+    if ($x.Model -cnotmatch $script:ProviderModelPatterns[$x.Provider]) { return "'$Spec' is not a valid $($x.Provider) model" }
+    return ''
+}
+
+# The specs for one verdict as a string array: null -> @(), 'x' -> @('x'), ['x','y'] -> @('x','y').
+# Returns $null when the value is of a wrong kind (a number, an object, a list holding a non-string).
+function Get-ModelChoices {
+    param($Value)
+    if ($null -eq $Value) { return , @() }
+    if ($Value -is [string]) { return , @($Value) }
+    if ($Value -is [array]) {
+        $out = @()
+        foreach ($v in $Value) { if ($v -isnot [string]) { return $null }; $out += $v }
+        return , $out
+    }
+    return $null
+}
+
+# Problems with a type's models block (all verdicts), for Test-TypeDefinition.
+function Get-ModelsProblems {
+    param($Models, [string[]]$Verdicts, [bool]$HasTools)
+    $p = @()
+    foreach ($v in $Verdicts) {
+        if (-not ($Models.PSObject.Properties.Name -contains $v)) { $p += "models.$v is missing (use null to skip)"; continue }
+        $choices = Get-ModelChoices $Models.$v
+        if ($null -eq $choices) { $p += "models.$v must be a model, a list of models or null"; continue }
+        if (($Models.$v -is [array]) -and ($choices.Count -lt 1 -or $choices.Count -gt $script:MaxModelChoices)) { $p += "models.$v must list 1-$($script:MaxModelChoices) models"; continue }
+        foreach ($c in $choices) {
+            $why = Test-ModelSpec $c
+            if ($why) { $p += "models.$v $why"; continue }
+            $x = ConvertTo-ModelSpec $c
+            if ($v -eq 'hold' -and $x.Provider -eq 'claude') { $p += 'models.hold must be null or name only non-claude models (the plan budget holds claude)' }
+            if ($HasTools -and $x.Provider -ne 'claude') { $p += "models.$v '$c': only claude can run a type with tools (no safe tool mapping for $($x.Provider) yet)" }
+        }
+    }
+    return $p
+}
+
+# The candidates for a verdict, in order: @(@{ Provider; Model; Spec }). '@normal' / '@fallback' read
+# config.json's models (claude). On hold, claude entries are dropped (validation already refuses them).
+function Resolve-TypeCandidates {
+    param($Type, [string]$Verdict, $Config)
+    if (@('normal', 'no-opus', 'unknown', 'hold') -notcontains $Verdict) { $Verdict = 'unknown' }
+    if ($null -eq $Type.models -or -not ($Type.models.PSObject.Properties.Name -contains $Verdict)) { return }
+    $choices = Get-ModelChoices $Type.models.$Verdict
+    $out = @()
+    foreach ($c in @($choices)) {
+        $x = ConvertTo-ModelSpec $c
+        if ($null -eq $x) { continue }
+        $m = $x.Model
+        if ($m -eq '@normal') { $m = "$($Config.models.normal)" }
+        elseif ($m -eq '@fallback') { $m = "$($Config.models.fallback)" }
+        if ($Verdict -eq 'hold' -and $x.Provider -eq 'claude') { continue }
+        $out += @{ Provider = $x.Provider; Model = $m; Spec = $x.Spec }
+    }
+    return $out
+}
+
+# ---------------------------------------------------------------------------------------------------
+# config.json providers block
+
+# One provider's settings: the defaults overlaid with config.json's providers.<name>.
+function Get-ProviderSettings {
+    param($Config, [string]$Name)
+    $s = [ordered]@{}
+    foreach ($k in $script:ProviderDefaults[$Name].Keys) { $s[$k] = $script:ProviderDefaults[$Name][$k] }
+    $block = $null
+    if ($null -ne $Config -and $Config.PSObject.Properties.Name -contains 'providers' -and $null -ne $Config.providers -and
+        $Config.providers.PSObject.Properties.Name -contains $Name) { $block = $Config.providers.$Name }
+    if ($null -ne $block) { foreach ($pp in $block.PSObject.Properties) { if ($pp.Name -notlike '_*') { $s[$pp.Name] = $pp.Value } } }
+    return [pscustomobject]$s
+}
+
+# '' when an ollama baseUrl is http(s)://<host>[:port][/] with a loopback, LAN or tailnet host, else why.
+# No default host: Ve sets it. Hosts: 127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16, 100.64/10 (tailnet),
+# fd7a:115c:a1e0::/48 (tailnet IPv6), or a MagicDNS name ending in .ts.net.
+function Test-OllamaBaseUrl {
+    param([AllowNull()][AllowEmptyString()][string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return 'baseUrl is not set' }
+    $u = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u)) { return 'baseUrl is not an absolute URL' }
+    if (@('http', 'https') -notcontains $u.Scheme) { return 'baseUrl must be http or https' }
+    if ($u.UserInfo) { return 'baseUrl must not carry credentials' }
+    if ($u.AbsolutePath -ne '/' -or $u.Query -or $u.Fragment) { return 'baseUrl must have no path, query or fragment' }
+    $h = $u.Host.Trim('[', ']').ToLowerInvariant()
+    $ip = $null
+    if ([Net.IPAddress]::TryParse($h, [ref]$ip)) {
+        if ([Net.IPAddress]::IsLoopback($ip)) { return '' }
+        $b = $ip.GetAddressBytes()
+        if ($ip.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) {
+            if ($b[0] -eq 10) { return '' }
+            if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) { return '' }
+            if ($b[0] -eq 192 -and $b[1] -eq 168) { return '' }
+            if ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127) { return '' }
+        } elseif ($b.Length -eq 16 -and $b[0] -eq 0xfd -and $b[1] -eq 0x7a -and $b[2] -eq 0x11 -and $b[3] -eq 0x5c -and $b[4] -eq 0xa1 -and $b[5] -eq 0xe0) { return '' }
+        return "baseUrl host $h is not loopback, LAN or tailnet"
+    }
+    if ($h -match '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$') { return '' }
+    return "baseUrl host $h is not an IP on loopback, LAN or tailnet, nor a *.ts.net name"
+}
+
+# Problems with config.json's providers block (install refuses on any; run time treats a bad provider as off).
+function Test-ProviderConfig {
+    param($Config)
+    $p = @()
+    if ($null -eq $Config -or -not ($Config.PSObject.Properties.Name -contains 'providers') -or $null -eq $Config.providers) { return }
+    foreach ($pp in $Config.providers.PSObject.Properties) {
+        if ($pp.Name -like '_*') { continue }
+        if ($script:Providers -notcontains $pp.Name) { $p += "providers.$($pp.Name) is not a known provider"; continue }
+        $s = Get-ProviderSettings $Config $pp.Name
+        $n = $pp.Name
+        if ($s.enabled -isnot [bool]) { $p += "providers.$n.enabled must be true or false" }
+        $d = $s.dailyRuns
+        if (($d -isnot [int] -and $d -isnot [long]) -or $d -lt 0 -or $d -gt 1000) { $p += "providers.$n.dailyRuns must be a whole number 0-1000 (0 = no cap)" }
+        if ($n -eq 'ollama') {
+            if ($s.enabled -eq $true -or -not [string]::IsNullOrWhiteSpace("$($s.baseUrl)")) {
+                $why = Test-OllamaBaseUrl "$($s.baseUrl)"
+                if ($why) { $p += "providers.ollama.$why" }
+            }
+            if (($s.numCtx -isnot [int] -and $s.numCtx -isnot [long]) -or $s.numCtx -lt 512 -or $s.numCtx -gt 262144) { $p += 'providers.ollama.numCtx must be 512-262144' }
+            if ("$($s.keepAlive)" -notmatch '^(0|-1|\d{1,4}[smh])$') { $p += 'providers.ollama.keepAlive must be like 5m' }
+        }
+        if ($n -eq 'codex') {
+            $exe = "$($s.exe)"
+            if ($exe -and ($exe -notmatch '^[A-Za-z]:\\' -or $exe -notmatch '(?i)\.exe$')) { $p += 'providers.codex.exe must be an absolute path to a .exe (not the npm .cmd shim)' }
+            $hm = "$($s.home)"
+            if ($hm -and $hm -notmatch '^[A-Za-z]:\\') { $p += 'providers.codex.home must be an absolute path' }
+        }
+    }
+    return $p
+}
+
+# The enabled candidates, in order, plus a warning per skipped one ('codex_disabled').
+function Select-ProviderCandidates {
+    param([AllowEmptyCollection()][object[]]$Candidates, $Config)
+    $bad = @{}
+    foreach ($x in @(Test-ProviderConfig $Config)) { $bad[($x -split '\.')[1]] = $true }
+    $on = @(); $warn = @()
+    foreach ($c in @($Candidates | Where-Object { $null -ne $_ })) {
+        $s = Get-ProviderSettings $Config $c.Provider
+        if ($s.enabled -eq $true -and -not $bad.ContainsKey($c.Provider)) { $on += $c }
+        else { $w = "$($c.Provider)_disabled"; if ($warn -notcontains $w) { $warn += $w } }
+    }
+    return @{ Enabled = $on; Warnings = $warn }
+}
+
+# The provider's daily run cap (0 = none).
+function Get-ProviderCap {
+    param($Config, [string]$Provider)
+    $d = (Get-ProviderSettings $Config $Provider).dailyRuns
+    if ($d -is [int] -or $d -is [long]) { return [int]$d }
+    return 0
+}
+
+# 'provider_cap' when today's runs on the provider reached its cap, else ''.
+function Test-ProviderCap {
+    param([hashtable]$State, [string]$Provider, [int]$Cap)
+    if ($Cap -le 0) { return '' }
+    $n = 0
+    if ($null -ne $State.providers -and $State.providers.ContainsKey($Provider)) { $n = [int]$State.providers[$Provider] }
+    if ($n -ge $Cap) { return 'provider_cap' }
+    return ''
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Adapter results (one shape for every provider; run-job.ps1 then runs Complete-AdapterResult)
+
+function New-AdapterResult {
+    param([string]$Provider, [string]$Model)
+    return @{ Provider = $Provider; Status = 'runner_failed'; Object = $null; Text = $null; Model = $Model; Turns = 0
+        Usage = @{ inputTokens = 0; outputTokens = 0; costUsdNotional = 0 }; TokenState = $null; Warnings = @(); Log = ''
+        CacheRead = 0; CacheWrite = 0; ToolCounts = [ordered]@{}; FiveHour = $null; SevenDay = $null; Sources = $null; RateLimitLines = @() }
+}
+
+# The required / non-empty output key checks every provider shares. 'ok' or 'invalid_output'.
+function Test-OutputShape {
+    param($Output, [string[]]$RequiredKeys = @(), [string[]]$NonEmptyKeys = @())
+    # A JSON object only. (-is [pscustomobject] is true for any wrapped value, a parsed JSON array included.)
+    if ($null -eq $Output -or $Output.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { return 'invalid_output' }
+    foreach ($k in @($RequiredKeys | Where-Object { $_ })) { if (-not ($Output.PSObject.Properties.Name -contains $k)) { return 'invalid_output' } }
+    foreach ($k in @($NonEmptyKeys | Where-Object { $_ })) {
+        $v = $Output.$k
+        if ($null -eq $v -or @($v).Count -lt 1 -or ($v -is [string] -and $v.Trim().Length -eq 0)) { return 'invalid_output' }
+    }
+    return 'ok'
+}
+
+# An adapter's status plus its raw text (or the object claude already parsed) -> @{ Outcome; Output }.
+function Complete-AdapterResult {
+    param([string]$Status, [AllowNull()][AllowEmptyString()][string]$Text, $Object, [string[]]$RequiredKeys = @(), [string[]]$NonEmptyKeys = @())
+    if ($Status -ne 'ok') { return @{ Outcome = $Status; Output = $null } }
+    $out = $Object
+    if ($null -eq $out -and -not [string]::IsNullOrWhiteSpace($Text)) {
+        try { $out = $Text.Trim().TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { $out = $null }
+    }
+    $shape = Test-OutputShape -Output $out -RequiredKeys $RequiredKeys -NonEmptyKeys $NonEmptyKeys
+    if ($shape -ne 'ok') { return @{ Outcome = $shape; Output = $null } }
+    return @{ Outcome = 'ok'; Output = $out }
+}
+
+# ---------------------------------------------------------------------------------------------------
+# codex (OpenAI Codex CLI on Ve's ChatGPT plan; `codex exec`, no API key). Disabled by default.
+
+# The exact codex arguments. The prompt (type prompt + framed input) comes on stdin ('-').
+# Flags to re-check against the installed Codex CLI before enabling (plan step 2).
+function Get-CodexArgs {
+    param([string]$Model, [string]$Effort, [string]$WorkDir, [string]$SchemaPath, [string[]]$Tools = @())
+    if (@($Tools | Where-Object { $_ }).Count -gt 0) { throw 'codex runs tool-less types only' }
+    if (@('low', 'medium', 'high') -notcontains $Effort) { $Effort = 'medium' }
+    $a = @('exec', '--json', '--color', 'never', '--skip-git-repo-check', '--sandbox', 'read-only', '--cd', $WorkDir,
+        '--model', $Model, '--output-schema', $SchemaPath,
+        '-c', 'approval_policy=never', '-c', 'forced_login_method=chatgpt', '-c', 'tools.web_search=false',
+        '-c', 'mcp_servers={}', '-c', 'project_doc_max_bytes=0', '-c', "model_reasoning_effort=$Effort", '-')
+    return , $a
+}
+
+# codex's stdin: the type's prompt, a separator, then the framed input (same nonce markers as claude).
+function New-CodexPrompt {
+    param([string]$SystemPrompt, [string]$InputText)
+    return ($SystemPrompt.TrimEnd() + "`n`n---`n`n" + $InputText)
+}
+
+# 'ok' (ChatGPT sign-in), 'api_key' (an API key is configured: refused, as claude's apiKeySource) or
+# 'not_logged_in', from the text of <CODEX_HOME>\auth.json. Never returns or logs a value.
+function Test-CodexAuth {
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return 'not_logged_in' }
+    try { $j = $Text.TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { return 'not_logged_in' }
+    if ($null -eq $j -or $j -isnot [pscustomobject]) { return 'not_logged_in' }
+    $names = @($j.PSObject.Properties.Name)
+    if ($names -contains 'OPENAI_API_KEY' -and -not [string]::IsNullOrWhiteSpace("$($j.OPENAI_API_KEY)")) { return 'api_key' }
+    if ($names -contains 'auth_mode' -and "$($j.auth_mode)" -notmatch '^(?i)chatgpt$') { return 'api_key' }
+    if (-not ($names -contains 'tokens') -or $null -eq $j.tokens) { return 'not_logged_in' }
+    return 'ok'
+}
+
+# Reads `codex exec --json` lines. Returns @{ Started; Completed; Failed; Messages; ToolItems; Usage }.
+function Read-CodexStream {
+    param([AllowEmptyCollection()][string[]]$Lines)
+    $started = $false; $completed = 0; $failed = $null
+    $msgs = New-Object System.Collections.Generic.List[string]
+    $toolItems = New-Object System.Collections.Generic.List[string]
+    $u = @{ inputTokens = 0; outputTokens = 0; cachedInputTokens = 0 }
+    foreach ($line in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart()[0] -ne '{') { continue }
+        try { $o = $line | ConvertFrom-Json } catch { continue }
+        switch ("$($o.type)") {
+            'thread.started' { $started = $true }
+            'turn.completed' {
+                $completed++
+                if ($o.usage) {
+                    $u.inputTokens += [int]$o.usage.input_tokens; $u.outputTokens += [int]$o.usage.output_tokens
+                    $u.cachedInputTokens += [int]$o.usage.cached_input_tokens
+                }
+            }
+            'turn.failed' { $failed = "$($o.error.message)"; if (-not $failed) { $failed = 'turn failed' } }
+            'error' { $failed = "$($o.message)"; if (-not $failed) { $failed = 'error' } }
+            { $_ -eq 'item.started' -or $_ -eq 'item.updated' -or $_ -eq 'item.completed' } {
+                $it = $o.item
+                if ($null -eq $it) { break }
+                $kind = "$($it.type)"
+                if ($script:CodexQuietItems -notcontains $kind) { if (-not $toolItems.Contains($kind)) { $toolItems.Add($kind) } }
+                elseif ($kind -eq 'agent_message' -and "$($o.type)" -eq 'item.completed' -and $null -ne $it.text) { $msgs.Add("$($it.text)") }
+            }
+        }
+    }
+    return @{ Started = $started; Completed = $completed; Failed = $failed; Messages = $msgs.ToArray(); ToolItems = $toolItems.ToArray(); Usage = $u }
+}
+
+# A finished codex process -> @{ Status; Text; Warnings }. Any tool item refuses the run, whatever else
+# happened. Sign-in and allowance problems are provider_unavailable, so the next candidate can run.
+function Get-CodexStatus {
+    param($Stream, [bool]$TimedOut = $false, [bool]$Cancelled = $false, [string]$ErrText = '')
+    if ($Cancelled) { return @{ Status = 'cancelled'; Text = $null; Warnings = @() } }
+    if ($TimedOut) { return @{ Status = 'timeout'; Text = $null; Warnings = @() } }
+    if (@($Stream.ToolItems).Count -gt 0) { return @{ Status = 'runner_misconfigured'; Text = $null; Warnings = @($Stream.ToolItems | ForEach-Object { "codex_tool:$_" }) } }
+    $login = '(?i)(not logged in|log ?in|sign ?in|401|unauthori[sz]ed|authenticat|expired token|refresh token)'
+    $limit = '(?i)(usage limit|rate limit|429|quota|too many requests)'
+    $why = "$($Stream.Failed) $ErrText"
+    if ($Stream.Failed -or ($Stream.Completed -eq 0)) {
+        if ($why -match $login) { return @{ Status = 'provider_unavailable'; Text = $null; Warnings = @('codex_not_logged_in') } }
+        if ($why -match $limit) { return @{ Status = 'provider_unavailable'; Text = $null; Warnings = @('codex_limit') } }
+        return @{ Status = 'runner_failed'; Text = $null; Warnings = @() }
+    }
+    if (@($Stream.Messages).Count -eq 0) { return @{ Status = 'invalid_output'; Text = $null; Warnings = @() } }
+    return @{ Status = 'ok'; Text = @($Stream.Messages)[-1]; Warnings = @() }
+}
+
+# ---------------------------------------------------------------------------------------------------
+# ollama (HTTP /api/chat on a loopback, LAN or tailnet host; the GPU node later). Disabled by default.
+
+# The /api/chat body: the type prompt as the system message, the framed input as the user message,
+# `format` = the type's schema, no tools, no streaming.
+function New-OllamaBody {
+    param([string]$Model, [string]$SystemPrompt, [string]$InputText, [string]$SchemaJson, [int]$NumCtx = 8192, [string]$KeepAlive = '5m')
+    $schema = $SchemaJson | ConvertFrom-Json
+    $o = [ordered]@{ model = $Model
+        messages = @([ordered]@{ role = 'system'; content = $SystemPrompt }, [ordered]@{ role = 'user'; content = $InputText })
+        stream = $false; format = $schema; options = [ordered]@{ num_ctx = $NumCtx }; keep_alive = $KeepAlive }
+    return (ConvertTo-Json -InputObject $o -Depth 40 -Compress)
+}
+
+# POSTs the body to <BaseUrl>/api/chat with no proxy and no redirects. Polls every 250 ms for the
+# cancel marker and the deadline. Returns @{ StatusCode; Body; TimedOut; Cancelled; Unreachable }.
+function Invoke-OllamaChat {
+    param([string]$BaseUrl, [string]$Body, [int]$TimeoutSec = 120, [string]$CancelPath = '')
+    $r = @{ StatusCode = 0; Body = ''; TimedOut = $false; Cancelled = $false; Unreachable = $false }
+    $why = Test-OllamaBaseUrl $BaseUrl
+    if ($why) { throw "ollama $why" }
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy = $false; $handler.AllowAutoRedirect = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+    $client.MaxResponseContentBufferSize = 4MB
+    $cts = New-Object Threading.CancellationTokenSource
+    try {
+        $content = New-Object System.Net.Http.StringContent($Body, [Text.Encoding]::UTF8, 'application/json')
+        $task = $client.PostAsync($BaseUrl.TrimEnd('/') + '/api/chat', $content, $cts.Token)
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while (-not $task.IsCompleted) {
+            Start-Sleep -Milliseconds 250
+            if ($CancelPath -and (Test-Path -LiteralPath $CancelPath)) { $r.Cancelled = $true }
+            elseif ((Get-Date) -gt $deadline) { $r.TimedOut = $true }
+            if ($r.Cancelled -or $r.TimedOut) { $cts.Cancel(); break }
+        }
+        if ($r.Cancelled -or $r.TimedOut) { return $r }
+        if ($task.IsFaulted -or $task.IsCanceled) { $r.Unreachable = $true; return $r }
+        $resp = $task.Result
+        $r.StatusCode = [int]$resp.StatusCode
+        $r.Body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        return $r
+    } finally { $cts.Dispose(); $client.Dispose() }
+}
+
+# An /api/chat reply -> @{ Status; Text; Usage; Model; Warnings }. A missing model is provider_unavailable.
+function Read-OllamaReply {
+    param([int]$StatusCode, [AllowNull()][AllowEmptyString()][string]$Body)
+    $u = @{ inputTokens = 0; outputTokens = 0; costUsdNotional = 0 }
+    if ($StatusCode -eq 404) { return @{ Status = 'provider_unavailable'; Text = $null; Usage = $u; Model = $null; Warnings = @('ollama_model_missing') } }
+    if ($StatusCode -lt 200 -or $StatusCode -ge 300) { return @{ Status = 'runner_failed'; Text = $null; Usage = $u; Model = $null; Warnings = @("ollama_http_$StatusCode") } }
+    try { $j = $Body | ConvertFrom-Json } catch { $j = $null }
+    if ($null -eq $j -or $j -isnot [pscustomobject]) { return @{ Status = 'runner_failed'; Text = $null; Usage = $u; Model = $null; Warnings = @() } }
+    if ($null -ne $j.prompt_eval_count) { $u.inputTokens = [int]$j.prompt_eval_count }
+    if ($null -ne $j.eval_count) { $u.outputTokens = [int]$j.eval_count }
+    $model = $(if ($j.model) { "$($j.model)" } else { $null })
+    if ($j.error) { return @{ Status = 'runner_failed'; Text = $null; Usage = $u; Model = $model; Warnings = @() } }
+    if ($null -eq $j.message -or $null -eq $j.message.content) { return @{ Status = 'invalid_output'; Text = $null; Usage = $u; Model = $model; Warnings = @() } }
+    $w = @(); if ("$($j.done_reason)" -eq 'length') { $w += 'ollama_truncated' }
+    return @{ Status = 'ok'; Text = "$($j.message.content)"; Usage = $u; Model = $model; Warnings = $w }
+}
