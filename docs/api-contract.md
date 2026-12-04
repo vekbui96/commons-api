@@ -872,6 +872,160 @@ only). Archived jobs are deleted after 90 days; `DELETE` removes a job at once; 
 until Ve deletes them. Logs and usage records hold ids, phases, models, outcomes, sizes and
 timings only, never text.
 
+### `feedback`: live feedback inbox (owner only, private site only)
+
+The back end of the **Live feedback** toolbar in the private Commons (a shell feature, not a
+registry app: there is no `src/apps/feedback/` in the front end). Ve collects feedback items
+(note, area, page route, viewport, optional screenshot) into a draft batch and submits it; the
+API then hands the batch to the Commons loop through a spool folder on server-pc. **Private
+build only**: the public build never shows or calls any of this. Plan:
+`D:\projects\plans\2026-12-04-live-feedback\README.md`.
+
+All under `/api/apps/feedback/`. Same rules as `resume-tailor`: every answer has
+`Cache-Control: no-store`; identity, Origin and CSRF errors come first; writes need
+`X-Commons-Token`; **a present `Origin` must be the private origin** (loopback outside
+production), so the Pages origin gets `403 { "ok": false, "error": "origin_not_allowed" }` on
+every route. Success bodies are `{ "ok": true, ... }`; errors `{ "ok": false, "error", "field"?, "max"? }`.
+
+**Endpoints**
+
+| Method + path                                  | Body                                 | Success                                           |
+| ---------------------------------------------- | ------------------------------------ | ------------------------------------------------- |
+| `GET /batches[?status=draft\|submitted]`       |                                      | `200 { batches: [summary], limits }` (100 newest) |
+| `POST /batches`                                | `{}`                                 | `201 { batch }` (a new draft)                     |
+| `GET /batches/:id`                             |                                      | `200 { batch }`                                   |
+| `DELETE /batches/:id`                          |                                      | `200 {}` (draft only; items and images gone)      |
+| `POST /batches/:id/items`                      | `{ note, area, route, viewport }`    | `201 { item }` (draft only)                       |
+| `PATCH /batches/:id/items/:itemId`             | any of `note, area, route, viewport` | `200 { item }` (draft only)                       |
+| `DELETE /batches/:id/items/:itemId`            |                                      | `200 {}` (draft only)                             |
+| `PUT /batches/:id/items/:itemId/screenshot`    | raw PNG, `Content-Type: image/png`   | `200 { item }` (draft only; replaces any)         |
+| `GET /batches/:id/items/:itemId/screenshot`    |                                      | `200` the PNG (`image/png`), any status           |
+| `DELETE /batches/:id/items/:itemId/screenshot` |                                      | `200 { item }` (draft only)                       |
+| `POST /batches/:id/submit`                     | none                                 | `200 { batch }` (now `submitted`, read-only)      |
+| `GET /inbox`                                   |                                      | `200` inbox (below)                               |
+
+**Shapes**
+
+```jsonc
+// batch (GET /batches/:id, POST /batches, submit)
+{
+  "id": "fbb_0123456789abcdef",          // fbb_ + 16 hex
+  "status": "draft",                      // draft | submitted
+  "createdAt": "…", "updatedAt": "…", "submittedAt": null,
+  "items": [item],                        // by position
+  "inbox": null                           // inboxStatus once submitted
+}
+// summary (GET /batches): the batch without items, plus "itemCount"
+// item
+{
+  "id": "fbi_0123456789abcdef", "batchId": "fbb_…", "position": 1,   // 1-based, in order added
+  "note": "…",                            // 1-4000 chars (control chars dropped, trimmed)
+  "area": { "app": "server-map", "part": "legend" },  // app: kebab-case id (≤64); part: optional free text ≤120, or null
+  "route": "#/apps/server-map",           // the page route or hash, 1-500 printable ASCII, no spaces
+  "viewport": "desktop",                  // desktop | mobile
+  "screenshot": null,                     // or { "bytes", "width", "height", "sha256" }
+  "createdAt": "…", "updatedAt": "…"
+}
+// inboxStatus
+{
+  "state": "submitted",                   // submitted | picked-up | planned | done | rejected
+  "updatedAt": "…",                       // the loop's, or submittedAt
+  "refs": ["vekbui96/ops-hub#12"],        // plan issues the loop recorded (owner/repo#n), may be []
+  "spool": "outbox"                       // outbox | processed | missing (where the batch folder is now)
+}
+// GET /inbox
+{
+  "ok": true,
+  "spoolReady": true,                     // false: submit answers 503 spool_not_ready
+  "counts": { "draft": 0, "submitted": 1, "picked-up": 0, "planned": 0, "done": 0, "rejected": 0 },
+  "batches": [{ "id", "submittedAt", "itemCount", "inbox": inboxStatus }]   // 50 newest submitted; counts cover these
+}
+```
+
+`limits` (in `GET /batches`): `{ items: 30, drafts: 20, note: 4000, areaPart: 120, route: 500,
+screenshotBytes: 4194304, screenshotSide: 8192 }`.
+
+**Screenshots** are sent as the raw PNG body (not JSON, not base64), at most **4 MB**, width and
+height 1-8192. The API checks the PNG signature, header and end chunk. Show one with
+`GET …/screenshot` (it needs the owner's identity, so fetch it and use a blob URL).
+
+**Submit** writes the batch to the spool first, then marks it `submitted`; if the spool write
+fails, the batch stays a draft and can be submitted again. After submit, every write to the
+batch answers `409 batch_submitted`.
+
+| Status | `error`                                                                 | When                                                                                               |
+| ------ | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `400`  | `invalid_body`                                                          | not an object, unknown keys, empty `PATCH`, `POST /batches` body not `{}`                          |
+| `400`  | `invalid_field` / `required` / `too_long`                               | a field is wrong (`field`: `note`, `area`, `area.app`, `area.part`, `route`, `viewport`, `status`) |
+| `400`  | `not_png` / `bad_dimensions`                                            | the screenshot is not a PNG, or too large in pixels                                                |
+| `404`  | `not_found`                                                             | unknown batch, item or screenshot                                                                  |
+| `409`  | `batch_submitted`                                                       | a write to a submitted batch                                                                       |
+| `409`  | `batch_empty`                                                           | submit with no items                                                                               |
+| `409`  | `too_many_items` / `too_many_drafts`                                    | over 30 items in a batch / 20 open drafts (`max`)                                                  |
+| `409`  | `spool_conflict`                                                        | the spool already holds a different folder with this id                                            |
+| `413`  | `input_too_large` (no `ok`)                                             | screenshot over 4 MB, JSON over 1 MB (core error)                                                  |
+| `415`  | `png_required`                                                          | screenshot `PUT` without `Content-Type: image/png`                                                 |
+| `503`  | `spool_not_ready`                                                       | the spool folder is not set up on server-pc; still a draft                                         |
+| `500`  | `spool_write_failed` / `screenshot_missing` / `screenshot_write_failed` | disk error; nothing changed                                                                        |
+
+**Spool (server-pc only; what the Commons loop reads).** Root `COMMONS_FEEDBACK_SPOOL_DIR`,
+default `D:\services\commons-feedback`, created by the deploy (`scripts/feedback-spool.ps1`):
+inheritance off, SYSTEM and Administrators full control, `VeBui` modify, nobody else (no Users,
+no `NT SERVICE\commons-public`).
+
+- `outbox\<batchId>\batch.json` plus `<itemId>.png` for each item with a screenshot. Written
+  into `outbox\.tmp-<batchId>-<rand>\` and renamed, so a folder without the `.tmp-` prefix is
+  always complete. **Readers skip names starting with `.`.**
+- `batch.json`:
+
+  ```jsonc
+  {
+    "schema": 1,
+    "kind": "commons-feedback-batch",
+    "batchId": "fbb_…",
+    "createdAt": "…",
+    "submittedAt": "…",
+    "itemCount": 2,
+    "items": [
+      {
+        "id": "fbi_…",
+        "position": 1,
+        "note": "…",
+        "area": { "app": "server-map", "part": null },
+        "route": "#/apps/server-map",
+        "viewport": "mobile",
+        "screenshot": { "file": "fbi_….png", "bytes": 12345, "width": 390, "height": 844, "sha256": "…" }, // or null
+        "createdAt": "…",
+        "updatedAt": "…",
+      },
+    ],
+  }
+  ```
+
+- **The loop reports back with a status file**, `status\<batchId>.json` (written as Ve; write a
+  temp file in `status\` and rename it over the old one):
+
+  ```json
+  {
+    "schema": 1,
+    "batchId": "fbb_…",
+    "state": "picked-up",
+    "updatedAt": "2026-12-04T20:00:00Z",
+    "refs": ["vekbui96/ops-hub#12"]
+  }
+  ```
+
+  `state`: `picked-up` (the loop has read the batch), `planned` (plans filed), `done`, or
+  `rejected`. `refs` (optional, up to 20, `owner/repo#n`) carries no feedback text. A file that
+  is missing, over 16 KB, invalid, or names another batch is ignored (the batch shows
+  `submitted`). The loop may move a handled batch folder to `processed\<batchId>\`; the inbox
+  keeps tracking it (`spool: "processed"`).
+
+**Privacy:** notes, areas, routes and screenshots stay on server-pc: commons.db and
+`D:\services\commons-api\data\feedback\` (private ACL), and the spool. They never go to GitHub,
+logs or the public gateway (`commons-public` serves none of this). Logs and the audit table
+(`feedback_events`) hold ids, actions, counts and sizes only, with the request id.
+
 ## Key-value storage
 
 - Each app gets a key-value store on the server, scoped to its id (JSON values).

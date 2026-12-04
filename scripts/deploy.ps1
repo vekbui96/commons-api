@@ -71,6 +71,8 @@ $healthUrl = "http://127.0.0.1:$port/api/health"
 # nfc-controls hand-off files, shared with the public gateway (vekbui96/commons-public, D:\services\commons-public).
 $nfcSnapshot = 'D:\services\commons-public\snapshot\public-tags.json'
 $nfcPublicDb = 'D:\services\commons-public\data\public.db'
+# feedback spool (submitted live-feedback batches for the Commons loop); scripts\feedback-spool.ps1 owns its ACL.
+$feedbackSpool = 'D:\services\commons-feedback'
 
 . (Join-Path $PSScriptRoot 'service-acl.ps1')
 
@@ -139,7 +141,8 @@ function Install-Service {
     "COMMONS_DB_PATH=$(Join-Path $Target 'data\commons.db')",
     'COMMONS_ARCH_PATH=D:\hub\state\architecture.json', 'COMMONS_WORK_VIEW_PATH=D:\hub\state\work-view.json',
     'COMMONS_INBOX_REQUESTS_DIR=D:\hub\state\inbox-requests', 'COMMONS_INBOX_RESULTS_DIR=D:\hub\state\inbox-results',
-    "COMMONS_NFC_SNAPSHOT_PATH=$nfcSnapshot", "COMMONS_NFC_PUBLIC_DB=$nfcPublicDb"
+    "COMMONS_NFC_SNAPSHOT_PATH=$nfcSnapshot", "COMMONS_NFC_PUBLIC_DB=$nfcPublicDb",
+    "COMMONS_FEEDBACK_SPOOL_DIR=$feedbackSpool"
   )
   Protect-Key | Out-Null   # private before anything is written (nssm install creates it readable)
   Set-ServiceEnv $managed
@@ -261,6 +264,13 @@ if (-not (Test-Path (Join-Path $repo 'node_modules'))) { Exec 'npm install' { np
 if (-not $SkipVerify) { Say 'npm run verify'; Exec 'verify' { npm.cmd run verify } }
 Say 'npm run build'
 Exec 'build' { npm.cmd run build }
+
+# ---------------------------------------------------------------- feedback spool
+# Idempotent: creates D:\services\commons-feedback\{outbox,processed,status} with a protected ACL (backup, verify,
+# auto-rollback inside the script). Before the service stops, so a failure leaves the running build alone.
+Say 'feedback spool folder'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'feedback-spool.ps1') -Apply -SkipLoopHealth -Root $feedbackSpool -BackupDir $BackupDir
+if ($LASTEXITCODE -ne 0) { Fail "feedback spool (exit $LASTEXITCODE)" }
 
 # ---------------------------------------------------------------- stage
 New-Item -ItemType Directory -Force -Path $Target, (Join-Path $Target 'data'), $logDir | Out-Null
