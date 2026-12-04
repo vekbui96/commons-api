@@ -1,0 +1,23 @@
+{
+  "_readme": "The background lane's codex self-test (install-runner.ps1 -SelfTest): codex exec under the reduced token on Ve's ChatGPT sign-in. Fake data, GPT-6.2-Sol (the codex default), one tiny answer. Each run costs ~16k input tokens of codex's own overhead.",
+  "callers": ["selftest"],
+  "priority": "low",
+  "lane": "background",
+  "models": {
+    "normal": "codex:gpt-6.2-sol",
+    "no-opus": "codex:gpt-6.2-sol",
+    "unknown": "codex:gpt-6.2-sol",
+    "hold": "codex:gpt-6.2-sol"
+  },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 2,
+  "maxBudgetUsd": 0.05,
+  "dailyCap": 6,
+  "capGroup": "runner.pingcodex",
+  "tools": [],
+  "sensitivity": "public",
+  "input": [{ "name": "word", "maxChars": 100, "required": true }],
+  "requiredKeys": ["reply"],
+  "nonEmptyKeys": []
+}

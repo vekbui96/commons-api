@@ -792,7 +792,11 @@ order with removed sections last.
   30 s otherwise; refetch the list (and an open job) when `changeSeq` changes.
 
 **Job `error`** (state `failed`): `timeout` (3 min), `max_turns`, `invalid_output`,
-`invalid_job`, `claude_not_logged_in`, `runner_misconfigured`, `runner_failed`. Offer Retry.
+`invalid_job`, `claude_not_logged_in`, `runner_misconfigured`, `runner_failed`, and from the
+runner's provider layer (none arises while the resume types list Claude models only):
+`provider_not_allowed` (every provider the step may use is switched off for private data, see
+"AI privacy"), `provider_off` (those providers are turned off in the runner), `provider_unavailable`
+(not installed, not signed in, unreachable or out of allowance). Offer Retry.
 
 **Errors** (body `{ "ok": false, "error": "<code>", ... }`):
 
@@ -806,6 +810,62 @@ order with removed sections last.
 | `409`  | `revision_cap`       | feedback/redo at the cap; `revisions`, `maxRevisions`              |
 | `409`  | `version_not_found`  | no such version for `current` or `diff`                            |
 | `409`  | `fact_conflict`      | a fact with that key/alias exists; `factId` (on `POST /facts`)     |
+
+**AI privacy** (which AI providers may receive private data). The AI runner can run a job type
+on more than one provider (Claude today; Codex on Ve's ChatGPT plan; a local Ollama model later).
+Resume data is `private`: it goes to **Claude always**, and to another provider **only while Ve
+has switched that provider on here**. Default: every non-Claude provider off. The runner checks
+the switch on every run and fails closed (a missing, damaged or tampered switch = off); a private
+run whose only providers are switched off ends `failed` with error `provider_not_allowed`. Today
+the resume types list Claude models only, so the switch has no effect until a resume type names
+another provider; show it anyway (it is the safety catch for that day).
+
+| Method + path               | Body                     | Success                      |
+| --------------------------- | ------------------------ | ---------------------------- |
+| `GET /ai-privacy`           |                          | `200` privacy (below)        |
+| `PUT /ai-privacy/:provider` | `{ "allowed": boolean }` | `200` privacy plus `changed` |
+
+```json
+{
+  "ok": true,
+  "installed": true,
+  "providers": [
+    { "id": "claude", "label": "Claude (Anthropic)", "privateData": true, "fixed": true, "enabled": true },
+    { "id": "codex", "label": "Codex (OpenAI)", "privateData": false, "fixed": false, "enabled": true },
+    {
+      "id": "ollama",
+      "label": "Ollama (local model)",
+      "privateData": false,
+      "fixed": false,
+      "enabled": false
+    }
+  ],
+  "updatedAt": "2026-12-04T19:00:00.000Z",
+  "history": [{ "at": "2026-12-04T19:00:00.000Z", "provider": "codex", "allowed": false, "requestId": "…" }]
+}
+```
+
+- `providers`: always Claude first, then `codex`, `ollama` (more may be added later: render the
+  list, do not hard-code it). `fixed: true` means no switch (Claude is always allowed). `enabled`
+  is whether the provider is turned on in the runner at all (an install setting, not this switch):
+  show "not in use" next to a provider that is off, but keep its switch usable.
+- `privateData`: the switch. `PUT` with `{ "allowed": true|false }` (exactly that key) sets it;
+  `changed: false` when it already had that value. Turning one **on** is the risky direction:
+  confirm first ("Resume text, answers and saved facts may be sent to OpenAI (Codex) when a
+  resume step is set to use it."). Turning one off needs no confirmation.
+- `installed: false`: the runner has not set the switch up yet; show the switches read-only with
+  "Run the runner install to enable these switches" (a `PUT` answers `503 policy_not_installed`).
+- `history`: the last 20 changes, newest first (also kept on server-pc next to the switch).
+  `updatedAt` is `null` before the first change.
+- Same rules as the rest of this app: private origin only, owner only, `PUT` needs `X-Commons-Token`.
+
+| Status | `error`                | When                                                   |
+| ------ | ---------------------- | ------------------------------------------------------ |
+| `400`  | `bad_request`          | body is not exactly `{ "allowed": boolean }` (`field`) |
+| `404`  | `not_found`            | unknown provider                                       |
+| `409`  | `provider_fixed`       | `PUT /ai-privacy/claude` (always allowed)              |
+| `503`  | `policy_not_installed` | the runner install has not created the switch yet      |
+| `500`  | `policy_write_failed`  | the switch could not be written; nothing changed       |
 
 **Privacy:** jobs, versions and facts live in commons.db on server-pc (tailnet only, owner
 only). Archived jobs are deleted after 90 days; `DELETE` removes a job at once; facts stay

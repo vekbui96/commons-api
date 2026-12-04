@@ -9,22 +9,22 @@ until then the hub calls Claude directly, as before. API contract: `docs/api-con
 "resume-tailor". Resume design: `D:\projects\plans\2026-12-02-resume-tailor\private-ai-rewrite.md`.
 
 It is the one harness for every model family Ve uses for tool-less jobs: **claude** (Claude Code on the
-Max login, on today), **codex** (the Codex CLI on Ve's ChatGPT plan, built and tested, **off**) and
-**ollama** (a local model over HTTP, built and tested, **off**). Gemini and API-key providers come later,
+Max login, on), **codex** (the Codex CLI on Ve's ChatGPT plan, **on** since 2026-12-04; only types that name
+a `codex:` model use it) and **ollama** (a local model over HTTP, built and tested, **off**). Gemini and API-key providers come later,
 behind the integration gateway. Callers never see the difference: the job contract is the same. Plan:
 `D:\projects\plans\2026-12-04-multi-provider-ai\README.md`. Agentic work (the loops, the hub's Resolve
 with Claude) is not the runner's and stays on Claude Code.
 
-| File                 | What                                                                                                                        |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `run-job.ps1`        | a lane task's script: drain the lane's run files, one provider run per job (claude, codex or ollama adapter), write results |
-| `lib.ps1`            | pure helpers (types, validation, input framing, claude arguments, outcomes, caps), tested                                   |
-| `providers.ps1`      | the provider layer: `provider:model` specs, the `providers` block, provider caps, codex and ollama helpers, tested          |
-| `LowRights.cs`       | the loop kit's LUA reduced-token launcher, kit 1.0.0, never edited here                                                     |
-| `kit.lock.json`      | pins `LowRights.cs` (and the kit's `verify-kit.ps1`) by SHA-256; resync with the kit's `sync-kit.ps1`                       |
-| `config.json`        | Ve's limits: resume cap, timeout, turns, budget, effort, models; global daily ceiling; `providers`                          |
-| `types\<type>\`      | job types: `type.json`, `prompt.md`, `schema.json` (`resume.analyse`, `resume.rewrite`, `runner.ping`)                      |
-| `install-runner.ps1` | install / `-SelfTest` / `-BinOnly` / `-Remove` (elevated, by Ve; never by an agent)                                         |
+| File                 | What                                                                                                                                                         |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `run-job.ps1`        | a lane task's script: drain the lane's run files, one provider run per job (claude, codex or ollama adapter), write results                                  |
+| `lib.ps1`            | pure helpers (types, validation, input framing, claude arguments, outcomes, caps), tested                                                                    |
+| `providers.ps1`      | the provider layer: `provider:model` specs, the `providers` block, provider caps, codex and ollama helpers, tested                                           |
+| `LowRights.cs`       | the loop kit's LUA reduced-token launcher, kit 1.0.0, never edited here                                                                                      |
+| `kit.lock.json`      | pins `LowRights.cs` (and the kit's `verify-kit.ps1`) by SHA-256; resync with the kit's `sync-kit.ps1`                                                        |
+| `config.json`        | Ve's limits: resume cap, timeout, turns, budget, effort, models; global daily ceiling; `providers`                                                           |
+| `types\<type>\`      | job types: `type.json`, `prompt.md`, `schema.json` (`resume.analyse`, `resume.rewrite`; self-tests `runner.ping`, `runner.pingcodex`, `runner.privatecheck`) |
+| `install-runner.ps1` | install / `-SelfTest` / `-BinOnly` / `-Remove` (elevated, by Ve; never by an agent)                                                                          |
 
 ## Job types
 
@@ -78,14 +78,25 @@ the v1 input header, so their runs are byte-for-byte what they were.
 
 ## Providers
 
-config.json's `providers` block: `claude` (`enabled` true, no cap), `codex` and `ollama` (`enabled`
-**false**). Install refuses an invalid block; at run time an invalid provider is treated as off.
+config.json's `providers` block: `claude` (`enabled` true, no cap), `codex` (`enabled` **true**, 20 runs a
+day, `defaultModel` `gpt-6.2-sol`, `effort` `low`) and `ollama` (`enabled` **false**). Install refuses an
+invalid block; at run time an invalid provider is treated as off.
 
-| Provider | Adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Off until   |
-| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `claude` | today's `claude -p` path, flag for flag, under the reduced token (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | on          |
-| `codex`  | `codex exec --json --sandbox read-only --skip-git-repo-check --cd <empty dir> --model <m> --output-schema <schema> -c approval_policy=never -c forced_login_method=chatgpt -c tools.web_search=false -c mcp_servers={} -c project_doc_max_bytes=0 -c model_reasoning_effort=<e> -` under the **same** reduced token, prompt + framed input on stdin; `exe` (the native `codex.exe`, not the npm `.cmd`) and `home` (CODEX_HOME) in config. Refused before starting if `<home>\auth.json` holds an API key (`runner_misconfigured`, `codex_api_key`), unavailable if not signed in. Any `command_execution`, `file_change`, `mcp_tool_call`, `web_search` or unknown item in the events refuses the run (`codex_tool:<kind>`). Tokens from `turn.completed`; no notional cost | plan step 2 |
-| `ollama` | one `POST <baseUrl>/api/chat`: system = type prompt, user = framed input, `format` = the type's schema, `stream` false, no tools, no proxy, no redirects, type timeout. `baseUrl` has no default and must be loopback, LAN (10/8, 172.16/12, 192.168/16), tailnet (100.64/10, fd7a:115c:a1e0::/48) or a `*.ts.net` name. Tokens from `prompt_eval_count` / `eval_count`; cost 0                                                                                                                                                                                                                                                                                                                                                                                              | plan step 3 |
+**codex models** must be on the list Ve's ChatGPT plan offers (`$script:CodexModels` in `providers.ps1`, from
+`~\.codex\models_cache.json`, 2026-12-04): `gpt-6.2-sol` (default, fast; a type may write `codex:@default`),
+`gpt-6-luna` (cheap or bulk), `gpt-6.2-astra` (hard work), and `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`,
+`gpt-6-sol`, `gpt-5.6-luna`. Anything else is refused at install. Reasoning effort: the type's `effort`, else
+`providers.codex.effort` (low). **Allowance:** every codex run carries ~16k input tokens of codex's own
+overhead (measured 2026-12-04, 0.174.0) on top of the prompt and input, so prefer claude for tiny jobs.
+`exe` empty means the npm global install's native `codex.exe` under `%USERPROFILE%`
+(`AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe`),
+started directly under the reduced token (never the `.cmd`/`.ps1` shim).
+
+| Provider | Adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Off until   |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `claude` | today's `claude -p` path, flag for flag, under the reduced token (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | on          |
+| `codex`  | `codex exec --json --color never --skip-git-repo-check --ephemeral --ignore-user-config --sandbox read-only --cd <empty dir> --model <m> --output-schema <schema> -c approval_policy=never -c forced_login_method=chatgpt -c tools.web_search=false -c mcp_servers={} -c project_doc_max_bytes=0 -c model_reasoning_effort=<e> --disable apps --disable plugins --disable remote_plugin --disable plugin_sharing --disable skill_mcp_dependency_install --disable memories --disable browser_use --disable computer_use --disable image_generation --disable multi_agent --disable hooks -` (flags checked against Codex CLI 0.174.0; an unknown feature name makes codex exit 1, so the run fails rather than passing) under the **same** reduced token, prompt + framed input on stdin; `exe` (the native `codex.exe`, not the npm `.cmd`) and `home` (CODEX_HOME) in config. Refused before starting if `<home>\auth.json` holds an API key (`runner_misconfigured`, `codex_api_key`), unavailable if not signed in. Any `command_execution`, `file_change`, `mcp_tool_call`, `web_search` or unknown item in the events refuses the run (`codex_tool:<kind>`). Tokens from `turn.completed`; no notional cost | plan step 2 |
+| `ollama` | one `POST <baseUrl>/api/chat`: system = type prompt, user = framed input, `format` = the type's schema, `stream` false, no tools, no proxy, no redirects, type timeout. `baseUrl` has no default and must be loopback, LAN (10/8, 172.16/12, 192.168/16), tailnet (100.64/10, fd7a:115c:a1e0::/48) or a `*.ts.net` name. Tokens from `prompt_eval_count` / `eval_count`; cost 0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | plan step 3 |
 
 Every adapter returns the same shape (status, raw text or claude's parsed object, usage, model); the
 runner then applies the shared object / `requiredKeys` / `nonEmptyKeys` checks. A provider that is
@@ -94,6 +105,49 @@ unreachable or model missing) hands the run to the next candidate under its own 
 the reason, then `fallback:<from>><to>`); any other failure ends the run. Disabled providers are
 skipped (`<p>_disabled`); when none is left the outcome is `provider_off`. New outcomes
 (`provider_off`, `provider_unavailable`) only arise for types that name a non-claude model.
+
+## Private data (Ve's switch)
+
+A type with `sensitivity: private` (the resume types) sends Ve's resume text, answers and facts. Such a
+type's input goes to **claude always** and to another provider **only while Ve has switched it on**, in
+`<Root>\policy\private-data.json`:
+
+```json
+{
+  "version": 1,
+  "providers": { "codex": false, "ollama": false },
+  "updatedAt": "...",
+  "updatedBy": "commons-api"
+}
+```
+
+- **Default off** for codex and ollama (and for any provider added later until it is listed in
+  `$script:PrivateDataProviders` here and in commons-api's `aiPrivacy.ts`). Ollama defaults off too: the GPU
+  node is not set up and `baseUrl` may name any LAN or tailnet host, so Ve turns it on once it points at his
+  own machine.
+- **Flipped at run time, no reinstall:** private Commons, Resume tailor, "AI privacy" (`GET/PUT
+/api/apps/resume-tailor/ai-privacy[/:provider]`, owner only, CSRF, private origin). commons-api
+  (LocalSystem) writes the file (temp + rename) and appends each change to `policy\changes.jsonl`, plus one
+  log line. No UI handy: `PUT` from any tailnet device with the session token, or (elevated) edit the file.
+- **Who can write it:** `install-runner.ps1` creates `policy\` with a protected ACL: owner Administrators,
+  SYSTEM and Administrators full, an `NT SERVICE\` service account modify, Ve read only. Nothing running as Ve,
+  the runner and its claude/codex sessions included, can switch a provider on. Install never resets Ve's
+  choice; a missing file starts all off.
+- **Enforced by the runner on every run, fail closed:** `Select-PrivateCandidates` drops each non-claude
+  candidate of a private type that the switch does not allow (`warnings`: `<p>_private_not_allowed`), before
+  the enabled check, the caps and any provider start. A missing, unreadable or invalid file, or one whose owner
+  or any writer is not SYSTEM, Administrators or a service SID (or a reparse point), counts as all off
+  (`private_policy_missing` / `_unreadable` / `_invalid` / `_untrusted` in `warnings` and `runner.log`). When
+  nothing is left the outcome is **`provider_not_allowed`** (`started` false; commons-api fails the job with
+  that error). A type that is not exactly `public` counts as private. A claude-only type never reads the file.
+- **The resume types stay claude-only**, so today the switch changes nothing. To let a resume step use codex,
+  edit `runner/types/resume.analyse/type.json` (or `resume.rewrite`) `models`, e.g.
+  `"normal": ["@normal", "codex:gpt-6.2-sol"]` (claude first, codex as fallback) or `["codex:@default",
+"@normal"]` (codex first), commit, and reinstall with `install-runner.ps1 -BinOnly -SelfTest` (elevated):
+  types live in `bin\`, which only an elevated install can change. The switch then decides at run time
+  whether codex may actually get the data; with it off, the step falls through to claude, or ends
+  `provider_not_allowed` if no claude model is listed. commons-api's `/status` `model` still shows the
+  claude model; fine while codex is a fallback.
 
 ## How a run goes
 
@@ -131,7 +185,8 @@ Created by `install-runner.ps1` with a protected ACL before anything goes in: SY
 else; Administrators own it (so an elevated shell can re-ACL it). `bin\` and `bin.prev\` are
 read-only for SYSTEM, Ve and the service account, writable only by Administrators (elevated).
 
-`bin\` code, config, types · `bin.prev\` the previous `bin\` · `queue\` commons run files, `queue\hub\`,
+`bin\` code, config, types · `bin.prev\` the previous `bin\` · `policy\` Ve's private-data switch and its change
+log (written by commons-api only, Ve read-only) · `queue\` commons run files, `queue\hub\`,
 `queue\selftest\` · `out\` (same layout) results · `work\` one dir per run, deleted after ·
 `state\` locks, `daily.json`, `usage.jsonl`, `ratelimit\` · `logs\` `runner.log`.
 
@@ -147,6 +202,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runn
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -BinOnly -SelfTest  # same, then self-test both lanes; on failure bin\ goes back to bin.prev\
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -Remove    # tasks and folder gone; jobs stay queued (runner_not_installed)
 ```
+
+The self-test runs, per lane: **interactive** `resume.analyse` on claude; **background** `runner.ping` on
+claude, `runner.pingcodex` on codex (`gpt-6.2-sol`; first checks `codex features list` with the runner's
+`--disable` flags: every name known and off; then outcome ok, provider codex, reduced token, no tool, MCP or
+app item, no warnings; skipped while codex is off in config.json) and `runner.privatecheck` (the policy
+installed and trusted; while codex may not get private data, a private type naming only codex ends
+`provider_not_allowed` with nothing started; skipped while Ve has codex switched on).
 
 If `-SelfTest` reports `claude_not_logged_in` under S4U although `claude` works for Ve
 interactively, reinstall with `-LogonType Password`.

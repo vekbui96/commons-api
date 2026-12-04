@@ -61,6 +61,8 @@ foreach ($d in 'queue', 'out', 'work', 'state', 'logs') {
     if (-not (Test-Path -LiteralPath $Dirs[$d])) { New-Item -ItemType Directory -Path $Dirs[$d] -Force | Out-Null }
 }
 $Dirs.ratelimit = Join-Path $Dirs.state 'ratelimit'
+# Read only, never created here: install-runner.ps1 makes it (protected ACL), commons-api writes it.
+$Dirs.policy = Join-Path $Root 'policy'
 foreach ($c in $script:Callers.Values) {
     if (-not $c.Dir) { continue }
     foreach ($base in $Dirs.queue, $Dirs.out) {
@@ -203,13 +205,13 @@ try {
     }
 
     # The codex adapter: codex exec on Ve's ChatGPT sign-in, under the same reduced token, in an empty
-    # per-run dir, read-only sandbox, approvals never, no web search, no MCP, JSON events parsed. Tool-less
-    # types only. Disabled by default; never called live until plan step 2.
+    # per-run dir, read-only sandbox, approvals never, no web search, no MCP, no user config, no session
+    # files, JSON events parsed. Tool-less types only. On since plan step 2 (2026-12-04).
     function Invoke-CodexAdapter {
         param($Cand, $Type, $Limits, [string]$Work, [string]$InputPath, [string]$CancelPath)
         $a = New-AdapterResult 'codex' $Cand.Model
         $set = Get-ProviderSettings $Config 'codex'
-        $exe = $(if ($CodexExe) { $CodexExe } else { "$($set.exe)" })
+        $exe = $(if ($CodexExe) { $CodexExe } else { Get-CodexExe $set })
         if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { $a.Status = 'provider_unavailable'; $a.Warnings = @('codex_not_installed'); return $a }
         $codexHome = $(if ("$($set.home)") { "$($set.home)" } else { Join-Path $env:USERPROFILE '.codex' })
         $authText = $null
@@ -224,7 +226,9 @@ try {
         [IO.File]::WriteAllText($schemaPath, (Get-CompactSchema $Type.schemaPath), $utf8)
         $promptPath = Join-Path $Work 'codex-input.txt'
         [IO.File]::WriteAllText($promptPath, (New-CodexPrompt -SystemPrompt ([IO.File]::ReadAllText($Type.promptPath, $utf8)) -InputText ([IO.File]::ReadAllText($InputPath, $utf8))), $utf8)
-        $codexArgs = Get-CodexArgs -Model $Cand.Model -Effort "$($Limits.effort)" -WorkDir $cwd -SchemaPath $schemaPath -Tools @($Type.toolList)
+        # Reasoning effort: the type's own effort when it sets one, else providers.codex.effort (low).
+        $effort = $(if (Test-HasProp $Type 'effort') { "$($Type.effort)" } else { "$($set.effort)" })
+        $codexArgs = Get-CodexArgs -Model $Cand.Model -Effort $effort -WorkDir $cwd -SchemaPath $schemaPath -Tools @($Type.toolList)
         $outPath = Join-Path $Work 'codex-stdout.jsonl'; $errPath = Join-Path $Work 'codex-stderr.txt'
         $hadHome = Test-Path env:CODEX_HOME; $oldHome = $env:CODEX_HOME
         $env:CODEX_HOME = $codexHome
@@ -331,6 +335,13 @@ try {
                 $res.outcome = 'budget_skip'; $res.warnings = @("verdict_$verdict"); return
             }
             $warn = New-Object System.Collections.Generic.List[string]
+            # Private data goes only to claude and to the providers Ve allowed in policy\private-data.json
+            # (read per run, so a switch takes effect on the next run; missing or untrusted = none allowed).
+            $priv = Select-PrivateCandidates -Candidates $cands -Type $type -PolicyDir $Dirs.policy -CheckAcl (-not $Direct)
+            foreach ($w in @($priv.Warnings)) { $warn.Add($w) }
+            if ($priv.Problem -and @($priv.Warnings).Count -gt 0) { Write-Log "run ${runId}: private-data policy $($priv.Problem) $($priv.Detail) (non-claude providers treated as not allowed)" }
+            $cands = @($priv.Allowed)
+            if ($cands.Count -eq 0) { $res.outcome = 'provider_not_allowed'; $res.warnings = @($warn); return }
             $pick = Select-ProviderCandidates $cands $Config
             foreach ($w in @($pick.Warnings)) { $warn.Add($w) }
             $cands = @($pick.Enabled)

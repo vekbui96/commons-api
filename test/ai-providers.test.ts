@@ -108,7 +108,7 @@ async function closedPort(): Promise<number> {
 describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 30_000 }, () => {
   it("accepts provider:model specs and fallback lists, and refuses unknown providers, claude on hold and tools off claude", () => {
     const dir = tempDir("ai-prov-types-");
-    writeType(dir, "hub.list", hubType({ normal: ["codex:gpt-5.1-codex-mini", "claude-haiku-5-5"] }));
+    writeType(dir, "hub.list", hubType({ normal: ["codex:gpt-6.2-sol", "claude-haiku-5-5"] }));
     writeType(dir, "hub.ollama", hubType({ normal: "ollama:qwen3.5:4b", hold: ["ollama:qwen3.5:4b"] }));
     writeType(dir, "hub.alias", hubType({ normal: "claude:sonnet", "no-opus": ["claude:haiku"] }));
     writeType(dir, "hub.openai", hubType({ normal: "openai:gpt-4o" }));
@@ -117,7 +117,7 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
     writeType(
       dir,
       "hub.toolcodex",
-      hubType({ normal: ["claude-haiku-5-5", "codex:gpt-x"] }, { tools: ["WebSearch"] }),
+      hubType({ normal: ["claude-haiku-5-5", "codex:gpt-6-luna"] }, { tools: ["WebSearch"] }),
     );
     writeType(
       dir,
@@ -126,27 +126,37 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
     );
     writeType(dir, "hub.number", hubType({ normal: 3 }));
     writeType(dir, "hub.badmodel", hubType({ normal: "codex:Bad Model" }));
+    writeType(dir, "hub.notonplan", hubType({ normal: "codex:gpt-4o-mini" }));
+    writeType(
+      dir,
+      "hub.codexdefault",
+      hubType({ normal: "codex:@default", "no-opus": "codex:gpt-6.2-astra" }),
+    );
     const out = ps(`
       $t = Get-AiTypes ${q(dir)}
       @{ ok = @($t.Types.Keys | Sort-Object); problems = @($t.Problems) } | ConvertTo-Json -Depth 4`) as {
       ok: string[];
       problems: string[];
     };
-    expect(out.ok).toEqual(["hub.alias", "hub.list", "hub.ollama"]);
+    expect(out.ok).toEqual(["hub.alias", "hub.codexdefault", "hub.list", "hub.ollama"]);
     const p = out.problems.join("\n");
     expect(p).toContain("hub.openai: models.normal 'openai:gpt-4o' names an unknown provider 'openai'");
     expect(p).toContain("hub.bare: models.normal 'qwen3.5:4b' names an unknown provider 'qwen3.5'");
     expect(p).toContain("hub.holdclaude: models.hold must be null or name only non-claude models");
-    expect(p).toContain("hub.toolcodex: models.normal 'codex:gpt-x': only claude can run a type with tools");
+    expect(p).toContain(
+      "hub.toolcodex: models.normal 'codex:gpt-6-luna': only claude can run a type with tools",
+    );
     expect(p).toContain("hub.toomany: models.normal must list 1-4 models");
     expect(p).toContain("hub.number: models.normal must be a model, a list of models or null");
-    expect(p).toContain("hub.badmodel: models.normal 'codex:Bad Model' is not a valid codex model");
+    expect(p).toContain("hub.badmodel: models.normal 'codex:Bad Model' is not a codex model on Ve's plan");
+    expect(p).toContain("hub.notonplan: models.normal 'codex:gpt-4o-mini' is not a codex model on Ve's plan");
   });
 
   it("resolves candidates in order, drops claude on hold, and skips disabled providers", () => {
     const out = ps(`
       $cfg = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
-      $type = [pscustomobject]@{ models = [pscustomobject]@{ normal = @('codex:gpt-x', '@normal', 'ollama:qwen3.5:4b'); 'no-opus' = 'claude:sonnet'; unknown = $null; hold = @('ollama:qwen3.5:4b') } }
+      $cfg.providers.codex.enabled = $false
+      $type = [pscustomobject]@{ models = [pscustomobject]@{ normal = @('codex:gpt-6-luna', '@normal', 'ollama:qwen3.5:4b'); 'no-opus' = 'claude:sonnet'; unknown = $null; hold = @('ollama:qwen3.5:4b') } }
       $n = @(Resolve-TypeCandidates $type 'normal' $cfg)
       $sel = Select-ProviderCandidates $n $cfg
       @{ normal = @($n | ForEach-Object { "$($_.Provider)|$($_.Model)" })
@@ -154,19 +164,24 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
          unknown = @(Resolve-TypeCandidates $type 'unknown' $cfg).Count
          hold = @(Resolve-TypeCandidates $type 'hold' $cfg | ForEach-Object { "$($_.Provider)|$($_.Model)" })
          enabled = @($sel.Enabled | ForEach-Object { $_.Provider }); warnings = @($sel.Warnings)
-         firstModel = Resolve-TypeModel $type 'normal' $cfg } | ConvertTo-Json`) as Record<string, unknown>;
+         firstModel = Resolve-TypeModel $type 'normal' $cfg
+         codexDefault = @(Resolve-TypeCandidates ([pscustomobject]@{ models = [pscustomobject]@{ normal = 'codex:@default' } }) 'normal' $cfg | ForEach-Object { "$($_.Provider)|$($_.Model)" }) } | ConvertTo-Json`) as Record<
+      string,
+      unknown
+    >;
     expect(out).toEqual({
-      normal: ["codex|gpt-x", "claude|claude-opus-5-5", "ollama|qwen3.5:4b"],
+      normal: ["codex|gpt-6-luna", "claude|claude-opus-5-5", "ollama|qwen3.5:4b"],
       noOpus: ["claude|sonnet"],
       unknown: 0,
       hold: ["ollama|qwen3.5:4b"],
       enabled: ["claude"],
       warnings: ["codex_disabled", "ollama_disabled"],
-      firstModel: "gpt-x",
+      firstModel: "gpt-6-luna",
+      codexDefault: ["codex|gpt-6.2-sol"],
     });
   });
 
-  it("checks the providers block: the shipped config is valid with codex and ollama off; ollama hosts are loopback, LAN or tailnet only", () => {
+  it("checks the providers block: the shipped config is valid with codex on and ollama off; ollama hosts are loopback, LAN or tailnet only", () => {
     const cfg = (providers: object) => q(JSON.stringify({ providers }));
     const out = ps(`
       $shipped = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
@@ -182,12 +197,15 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
          unknown = @(Test-ProviderConfig (${cfg({ openai: { enabled: true } })} | ConvertFrom-Json))
          cap = @(Test-ProviderConfig (${cfg({ codex: { dailyRuns: -1 } })} | ConvertFrom-Json))
          noBlock = @(Test-ProviderConfig ([pscustomobject]@{ dailyCap = 1 })).Count
+         shippedExe = Get-CodexExe (Get-ProviderSettings $shipped 'codex') 'C:\\Users\\someone'
+         setExe = Get-CodexExe ([pscustomobject]@{ exe = 'C:\\tools\\codex.exe' }) 'C:\\Users\\someone'
+         noProfile = Get-CodexExe ([pscustomobject]@{ exe = '' }) ''
          claudeDefault = (Get-ProviderSettings ([pscustomobject]@{ dailyCap = 1 }) 'claude').enabled } | ConvertTo-Json -Depth 4`) as Record<
       string,
       unknown
     >;
     expect(out.shipped).toBe(0);
-    expect(out.on).toEqual([true, false, false]);
+    expect(out.on).toEqual([true, true, false]);
     expect(out.urls).toEqual(["ok", "ok", "ok", "ok", "ok", "ok", "no", "no", "no", "no", "no", "no", "no"]);
     expect(out.enabledNoUrl).toEqual(["providers.ollama.baseUrl is not set"]);
     expect(String(out.badUrlOff)).toContain("not an IP on loopback, LAN or tailnet");
@@ -195,6 +213,12 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
     expect(out.unknown).toEqual(["providers.openai is not a known provider"]);
     expect(String(out.cap)).toContain("providers.codex.dailyRuns must be");
     expect(out.noBlock).toBe(0);
+    // No user name in config.json: an empty exe means the npm global install's native codex.exe.
+    expect(out.shippedExe).toBe(
+      "C:\\Users\\someone\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+    );
+    expect(out.setExe).toBe("C:\\tools\\codex.exe");
+    expect(out.noProfile).toBe("");
     expect(out.claudeDefault).toBe(true);
   });
 
@@ -228,6 +252,8 @@ describe.skipIf(!available)("runner/providers.ps1 adapters (pure halves)", { tim
       "--color",
       "never",
       "--skip-git-repo-check",
+      "--ephemeral",
+      "--ignore-user-config",
       "--sandbox",
       "read-only",
       "--cd",
@@ -248,6 +274,19 @@ describe.skipIf(!available)("runner/providers.ps1 adapters (pure halves)", { tim
       "project_doc_max_bytes=0",
       "-c",
       "model_reasoning_effort=low",
+      ...[
+        "apps",
+        "plugins",
+        "remote_plugin",
+        "plugin_sharing",
+        "skill_mcp_dependency_install",
+        "memories",
+        "browser_use",
+        "computer_use",
+        "image_generation",
+        "multi_agent",
+        "hooks",
+      ].flatMap((f) => ["--disable", f]),
       "-",
     ]);
     expect(out.bad).toBe("refused");
@@ -388,7 +427,12 @@ function runnerRoot({ verdict = "normal", providers = {} as Providers } = {}) {
     string,
     unknown
   > & { providers: Providers };
-  const merged: Providers = { ...config.providers };
+  // Tests start with codex off and a codex home that does not exist (never Ve's real sign-in);
+  // a test that wants codex passes enabled + home.
+  const merged: Providers = {
+    ...config.providers,
+    codex: { ...(config.providers.codex ?? {}), enabled: false, home: path.join(root, "no-codex-home") },
+  };
   for (const [k, v] of Object.entries(providers)) merged[k] = { ...(merged[k] ?? {}), ...v };
   const configPath = path.join(root, "config.json");
   writeFileSync(
@@ -586,7 +630,7 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
   it("runs a codex type through codex exec: empty dir, ChatGPT sign-in, no API keys, usage recorded", () => {
     const home = codexHome();
     const r = runnerRoot({ providers: { codex: { enabled: true, home } } });
-    writeType(r.types, "hub.codex", hubType({ normal: "codex:gpt-5.1-codex-mini" }));
+    writeType(r.types, "hub.codex", hubType({ normal: "codex:gpt-6.2-sol" }));
     hubJob(r.root, "r_codex0000001", "hub.codex");
     const record = path.join(r.root, "record.json");
     runLane(r, { FAKE_CODEX_RECORD: record });
@@ -594,7 +638,7 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
       outcome: "ok",
       started: true,
       provider: "codex",
-      model: "gpt-5.1-codex-mini",
+      model: "gpt-6.2-sol",
       turns: 1,
       usage: { inputTokens: 120, outputTokens: 30, costUsdNotional: 0 },
       output: { oneLine: "codex oneLine" },
@@ -608,12 +652,14 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
       codexHome: string;
       env: string[];
     };
-    expect(seen.args.slice(0, 7)).toEqual([
+    expect(seen.args.slice(0, 9)).toEqual([
       "exec",
       "--json",
       "--color",
       "never",
       "--skip-git-repo-check",
+      "--ephemeral",
+      "--ignore-user-config",
       "--sandbox",
       "read-only",
     ]);
@@ -632,7 +678,7 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
 
   it("refuses a codex run that used a tool, and one set up with an API key", () => {
     const r = runnerRoot({ providers: { codex: { enabled: true, home: codexHome() } } });
-    writeType(r.types, "hub.codex", hubType({ normal: "codex:gpt-x" }));
+    writeType(r.types, "hub.codex", hubType({ normal: "codex:gpt-6-luna" }));
     hubJob(r.root, "r_codextool001", "hub.codex");
     runLane(r, { FAKE_CODEX_MODE: "tool" });
     expect(hubResult(r.root, "r_codextool001")).toMatchObject({
@@ -642,7 +688,7 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
     });
 
     const k = runnerRoot({ providers: { codex: { enabled: true, home: codexHome("apikey") } } });
-    writeType(k.types, "hub.codex", hubType({ normal: ["codex:gpt-x", "claude-haiku-5-5"] }));
+    writeType(k.types, "hub.codex", hubType({ normal: ["codex:gpt-6-luna", "claude-haiku-5-5"] }));
     hubJob(k.root, "r_codexkey0001", "hub.codex");
     runLane(k);
     expect(hubResult(k.root, "r_codexkey0001")).toMatchObject({
@@ -654,7 +700,7 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
 
   it("falls back down the list when a provider is unavailable, and counts each provider", () => {
     const r = runnerRoot({ providers: { codex: { enabled: true, home: codexHome() } } });
-    writeType(r.types, "hub.codex", hubType({ normal: ["codex:gpt-x", "claude-haiku-5-5"] }));
+    writeType(r.types, "hub.codex", hubType({ normal: ["codex:gpt-6-luna", "claude-haiku-5-5"] }));
     hubJob(r.root, "r_fallback0001", "hub.codex");
     runLane(r, { FAKE_CODEX_MODE: "nologin" });
     expect(hubResult(r.root, "r_fallback0001")).toMatchObject({
@@ -668,8 +714,8 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
 
   it("skips disabled providers (provider_off when none is left) and stops at a provider's daily cap", () => {
     const off = runnerRoot();
-    writeType(off.types, "hub.codex", hubType({ normal: "codex:gpt-x" }));
-    writeType(off.types, "hub.mixed", hubType({ normal: ["codex:gpt-x", "claude-haiku-5-5"] }));
+    writeType(off.types, "hub.codex", hubType({ normal: "codex:gpt-6-luna" }));
+    writeType(off.types, "hub.mixed", hubType({ normal: ["codex:gpt-6-luna", "claude-haiku-5-5"] }));
     hubJob(off.root, "r_off000000001", "hub.codex");
     hubJob(off.root, "r_off000000002", "hub.mixed");
     runLane(off);
@@ -685,7 +731,7 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
     });
 
     const capped = runnerRoot({ providers: { codex: { enabled: true, home: codexHome(), dailyRuns: 1 } } });
-    writeType(capped.types, "hub.codex", hubType({ normal: "codex:gpt-x" }));
+    writeType(capped.types, "hub.codex", hubType({ normal: "codex:gpt-6-luna" }));
     hubJob(capped.root, "r_pcap00000001", "hub.codex");
     hubJob(capped.root, "r_pcap00000002", "hub.codex");
     runLane(capped);
@@ -757,3 +803,201 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 providers", { 
     });
   });
 });
+
+// ---- the private-data switch (policy\private-data.json) ------------------------------------------
+
+const privateType = (models: Record<string, unknown>) => hubType(models, { sensitivity: "private" });
+function writePolicy(root: string, providers: Record<string, unknown>, version: unknown = 1) {
+  mkdirSync(path.join(root, "policy"), { recursive: true });
+  writeFileSync(path.join(root, "policy", "private-data.json"), JSON.stringify({ version, providers }));
+}
+
+describe.skipIf(!available)("runner/providers.ps1 private-data switch", { timeout: 30_000 }, () => {
+  it("trusts only SYSTEM, Administrators and service SIDs as owner or writer", () => {
+    const e = (sid: string, rights: number, allow = true, inheritOnly = false) =>
+      `@{ Sid = '${sid}'; Rights = [int64]${rights}; Allow = $${allow}; InheritOnly = $${inheritOnly} }`;
+    const ve = "S-1-5-21-1-2-3-1001";
+    const out = ps(`
+      $sys = ${e("S-1-5-18", 0x1f01ff)}; $adm = ${e("S-1-5-32-544", 0x1f01ff)}
+      $f = { param($o, $es) $x = Get-PolicyAclProblem $o $es; if ($x) { 'no' } else { 'ok' } }
+      @{ good = & $f 'S-1-5-32-544' @($sys, $adm, ${e(ve, 0x1200a9)})
+         service = & $f 'S-1-5-18' @($sys, ${e("S-1-5-80-1-2-3-4-5", 0x1301bf)})
+         veOwner = & $f '${ve}' @($sys)
+         veModify = & $f 'S-1-5-32-544' @($sys, ${e(ve, 0x1301bf)})
+         usersWrite = & $f 'S-1-5-32-544' @($sys, ${e("S-1-5-32-545", 0x2)})
+         veDelete = & $f 'S-1-5-32-544' @(${e(ve, 0x10000)})
+         veDac = & $f 'S-1-5-32-544' @(${e(ve, 0x40000)})
+         genericWrite = & $f 'S-1-5-32-544' @(${e(ve, 0x40000000)})
+         denyIgnored = & $f 'S-1-5-32-544' @(${e(ve, 0x1f01ff, false)})
+         inheritOnlyIgnored = & $f 'S-1-5-32-544' @(${e("S-1-3-0", 0x1f01ff, true, true)}) } | ConvertTo-Json`);
+    expect(out).toEqual({
+      good: "ok",
+      service: "ok",
+      veOwner: "no",
+      veModify: "no",
+      usersWrite: "no",
+      veDelete: "no",
+      veDac: "no",
+      genericWrite: "no",
+      denyIgnored: "ok",
+      inheritOnlyIgnored: "ok",
+    });
+  });
+
+  it("reads the switch fail closed and drops non-claude providers from private types only", () => {
+    const dir = (providers: Record<string, unknown> | null, version: unknown = 1, raw?: string) => {
+      const root = tempDir("ai-priv-");
+      if (raw !== undefined) {
+        mkdirSync(path.join(root, "policy"));
+        writeFileSync(path.join(root, "policy", "private-data.json"), raw);
+      } else if (providers) writePolicy(root, providers, version);
+      return path.join(root, "policy");
+    };
+    const read = (d: string) =>
+      `$(& { $p = Read-PrivateDataPolicy -Dir ${q(d)} -CheckAcl $false; "$($p.Problem)|codex=$($p.Allowed.codex)|ollama=$($p.Allowed.ollama)" })`;
+    const sel = (sensitivity: string, models: string, d: string) =>
+      `$(& { $t = [pscustomobject]@{ sensitivity = '${sensitivity}' }; $c = @(${models} | ForEach-Object { ConvertTo-ModelSpec $_ })
+             $r = Select-PrivateCandidates -Candidates $c -Type $t -PolicyDir ${q(d)} -CheckAcl $false
+             (@($r.Allowed | ForEach-Object { $_.Provider }) -join ',') + '|' + (@($r.Warnings) -join ',') })`;
+    const none = dir(null);
+    const off = dir({ codex: false, ollama: false });
+    const on = dir({ codex: true, ollama: false, gemini: true });
+    const out = ps(`
+      @{ missing = ${read(none)}
+         off = ${read(off)}
+         on = ${read(on)}
+         stringTrue = ${read(dir({ codex: "true", ollama: 1 }))}
+         version2 = ${read(dir({ codex: true }, 2))}
+         notJson = ${read(dir(null, 1, "{ codex: true"))}
+         array = ${read(dir(null, 1, "[1]"))}
+         publicType = ${sel("public", "@('codex:gpt-6-luna', 'claude-haiku-5-5')", none)}
+         claudeOnly = ${sel("private", "@('claude-haiku-5-5')", none)}
+         privateMissing = ${sel("private", "@('codex:gpt-6-luna', 'ollama:q', 'claude-haiku-5-5')", none)}
+         privateOff = ${sel("private", "@('codex:gpt-6-luna')", off)}
+         privateOn = ${sel("private", "@('codex:gpt-6-luna', 'ollama:q', 'claude-haiku-5-5')", on)}
+         oddSensitivity = ${sel("secret", "@('codex:gpt-6-luna')", on.replace("policy", "nope"))} } | ConvertTo-Json`);
+    expect(out).toEqual({
+      missing: "private_policy_missing|codex=False|ollama=False",
+      off: "|codex=False|ollama=False",
+      on: "|codex=True|ollama=False",
+      stringTrue: "|codex=False|ollama=False",
+      version2: "private_policy_invalid|codex=False|ollama=False",
+      notJson: "private_policy_invalid|codex=False|ollama=False",
+      array: "private_policy_invalid|codex=False|ollama=False",
+      publicType: "codex,claude|",
+      claudeOnly: "claude|",
+      privateMissing: "claude|codex_private_not_allowed,ollama_private_not_allowed,private_policy_missing",
+      privateOff: "|codex_private_not_allowed",
+      privateOn: "codex,claude|ollama_private_not_allowed",
+      oddSensitivity: "|codex_private_not_allowed,private_policy_missing",
+    });
+  });
+
+  it.skipIf(process.platform !== "win32")(
+    "does not trust a policy file the current user can write (as a job session could)",
+    () => {
+      const root = tempDir("ai-priv-acl-");
+      writePolicy(root, { codex: true });
+      const out = ps(`
+        $p = Read-PrivateDataPolicy -Dir ${q(path.join(root, "policy"))} -CheckAcl $true
+        @{ problem = $p.Problem; codex = $p.Allowed.codex } | ConvertTo-Json`);
+      expect(out).toEqual({ problem: "private_policy_untrusted", codex: false });
+    },
+  );
+});
+
+describe.skipIf(process.platform !== "win32")(
+  "runner/run-job.ps1 private-data switch",
+  { timeout: 120_000 },
+  () => {
+    it("never starts codex for a private type while the switch is off, missing or untrusted", () => {
+      const r = runnerRoot({ providers: { codex: { enabled: true, home: codexHome() } } });
+      writeType(r.types, "hub.secret", privateType({ normal: "codex:gpt-6-luna" }));
+      writeType(r.types, "hub.secretmix", privateType({ normal: ["codex:gpt-6-luna", "claude-haiku-5-5"] }));
+      writeType(r.types, "hub.open", hubType({ normal: "codex:gpt-6-luna" }));
+      hubJob(r.root, "r_priv00000001", "hub.secret");
+      hubJob(r.root, "r_priv00000002", "hub.secretmix");
+      hubJob(r.root, "r_priv00000003", "hub.open");
+      const record = path.join(r.root, "record.json");
+      // No policy file at all: fail closed.
+      runLane(r, { FAKE_CODEX_RECORD: record, FAKE_CLAUDE_RECORD: path.join(r.root, "claude.json") });
+      expect(hubResult(r.root, "r_priv00000001")).toMatchObject({
+        outcome: "provider_not_allowed",
+        started: false,
+        provider: null,
+        warnings: ["codex_private_not_allowed", "private_policy_missing"],
+      });
+      expect(hubResult(r.root, "r_priv00000002")).toMatchObject({
+        outcome: "ok",
+        provider: "claude",
+        warnings: ["codex_private_not_allowed", "private_policy_missing"],
+      });
+      // A public type is not gated: it reaches codex.
+      expect(hubResult(r.root, "r_priv00000003")).toMatchObject({ outcome: "ok", provider: "codex" });
+      const seen = JSON.parse(readFileSync(record, "utf8")) as { stdin: string };
+      expect(seen.stdin).toContain("Type: hub.open");
+      expect(daily(r.root)).toMatchObject({ providers: { codex: 1, claude: 1 } });
+      expect(usageLines(r.root)[0]).toMatchObject({ outcome: "provider_not_allowed", started: false });
+
+      // Switch off: same refusal, codex still never started for the private type.
+      rmSync(record, { force: true });
+      writePolicy(r.root, { codex: false, ollama: false });
+      hubJob(r.root, "r_priv00000004", "hub.secret");
+      runLane(r, { FAKE_CODEX_RECORD: record });
+      expect(hubResult(r.root, "r_priv00000004")).toMatchObject({
+        outcome: "provider_not_allowed",
+        warnings: ["codex_private_not_allowed"],
+      });
+      expect(existsSync(record)).toBe(false);
+    });
+
+    it("lets a private type reach codex once Ve switches codex on, on the next run", () => {
+      const r = runnerRoot({ providers: { codex: { enabled: true, home: codexHome() } } });
+      writeType(r.types, "hub.secret", privateType({ normal: "codex:gpt-6-luna" }));
+      writePolicy(r.root, { codex: true, ollama: false });
+      hubJob(r.root, "r_privon000001", "hub.secret");
+      runLane(r);
+      expect(hubResult(r.root, "r_privon000001")).toMatchObject({
+        outcome: "ok",
+        provider: "codex",
+        output: { oneLine: "codex oneLine" },
+        warnings: [],
+      });
+    });
+
+    it("ships the self-test types: codex ping (public) and the private check (codex only, refused while off)", () => {
+      const r = runnerRoot({ providers: { codex: { enabled: true, home: codexHome() } } });
+      writePolicy(r.root, { codex: false, ollama: false });
+      mkdirSync(path.join(r.root, "queue", "selftest"), { recursive: true });
+      for (const [runId, type] of [
+        ["r_stcodex00001", "runner.pingcodex"],
+        ["r_stpriv000001", "runner.privatecheck"],
+      ] as const)
+        writeFileSync(
+          path.join(r.root, "queue", "selftest", `${runId}.json`),
+          JSON.stringify({ version: 2, runId, type, idempotencyKey: runId, input: { word: "ping" } }),
+        );
+      const record = path.join(r.root, "record.json");
+      runLane(r, { FAKE_CODEX_RECORD: record });
+      const res = (id: string) =>
+        JSON.parse(readFileSync(path.join(r.root, "out", "selftest", `${id}.json`), "utf8")) as Record<
+          string,
+          unknown
+        >;
+      expect(res("r_stcodex00001")).toMatchObject({
+        outcome: "ok",
+        provider: "codex",
+        model: "gpt-6.2-sol",
+        output: { reply: "codex reply" },
+      });
+      expect(res("r_stpriv000001")).toMatchObject({
+        outcome: "provider_not_allowed",
+        started: false,
+        provider: null,
+        warnings: ["codex_private_not_allowed"],
+      });
+      const seen = JSON.parse(readFileSync(record, "utf8")) as { stdin: string };
+      expect(seen.stdin).toContain("Type: runner.pingcodex");
+    });
+  },
+);

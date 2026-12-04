@@ -11,9 +11,16 @@
   "globalDailyUsd": 15,
   "backgroundShare": 0.7,
   "providers": {
-    "_readme": "codex = the Codex CLI on Ve's ChatGPT sign-in (exe: the native codex.exe, not the npm .cmd shim; home: CODEX_HOME, default %USERPROFILE%\\.codex). ollama = /api/chat at baseUrl (loopback, LAN, tailnet IP or *.ts.net only; no default host). Both stay off until plan D:\\projects\\plans\\2026-12-04-multi-provider-ai steps 2 and 3.",
+    "_readme": "codex = the Codex CLI on Ve's ChatGPT sign-in (exe: the native codex.exe, not the npm .cmd/.ps1 shim; empty = the npm global install under %USERPROFILE%; home: CODEX_HOME, default %USERPROFILE%\\.codex). On since plan step 2 (2026-12-04): only types that name a codex: model use it, and a private type only while Ve allows codex in policy\\private-data.json (private Commons: resume tailor, AI privacy). Each codex run carries ~16k input tokens of codex's own overhead. ollama = /api/chat at baseUrl (loopback, LAN, tailnet IP or *.ts.net only; no default host); off until plan step 3. Plan: D:\\projects\\plans\\2026-12-04-multi-provider-ai",
     "claude": { "enabled": true, "dailyRuns": 0 },
-    "codex": { "enabled": false, "dailyRuns": 20, "exe": "", "home": "" },
+    "codex": {
+      "enabled": true,
+      "dailyRuns": 20,
+      "exe": "",
+      "home": "",
+      "defaultModel": "gpt-6.2-sol",
+      "effort": "low"
+    },
     "ollama": { "enabled": false, "dailyRuns": 50, "baseUrl": "", "numCtx": 8192, "keepAlive": "5m" }
   }
 }

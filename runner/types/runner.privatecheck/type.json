@@ -1,0 +1,23 @@
+{
+  "_readme": "The private-data switch's self-test (install-runner.ps1 -SelfTest, background lane). A private type that names only codex: while codex may not receive private data (policy/private-data.json, the default) every run must end provider_not_allowed before any provider starts. Fake data; never runs while codex is allowed (the self-test skips it then).",
+  "callers": ["selftest"],
+  "priority": "low",
+  "lane": "background",
+  "models": {
+    "normal": "codex:gpt-6.2-sol",
+    "no-opus": "codex:gpt-6.2-sol",
+    "unknown": "codex:gpt-6.2-sol",
+    "hold": "codex:gpt-6.2-sol"
+  },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 2,
+  "maxBudgetUsd": 0.05,
+  "dailyCap": 6,
+  "capGroup": "runner.privatecheck",
+  "tools": [],
+  "sensitivity": "private",
+  "input": [{ "name": "word", "maxChars": 100, "required": true }],
+  "requiredKeys": ["reply"],
+  "nonEmptyKeys": []
+}

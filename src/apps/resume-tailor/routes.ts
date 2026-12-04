@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import type { DatabaseSync } from "node:sqlite";
 import { defineAppRouter, type AppKv } from "../../core";
+import { createPrivacyFiles, isPrivateDataProvider, PrivacyError } from "./aiPrivacy";
 import { createJobService, ServiceError, type JobService } from "./jobs";
 import {
   isFactId,
@@ -227,6 +228,46 @@ export function createResumeRouter(deps: ResumeDeps): { router: Router; service:
       { write: true },
     ),
   );
+
+  // AI privacy: which providers may receive private data (Ve's switch; the runner enforces it).
+  const privacy = createPrivacyFiles(root);
+  router.get("/ai-privacy", (_req: Request, res: Response) => {
+    res.json({ ok: true, ...privacy.state() });
+  });
+  router.put("/ai-privacy/:provider", (req: Request, res: Response) => {
+    const provider = String(req.params.provider);
+    if (provider === "claude") {
+      res.status(409).json({ ok: false, error: "provider_fixed" });
+      return;
+    }
+    if (!isPrivateDataProvider(provider)) {
+      res.status(404).json({ ok: false, error: "not_found" });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const keys = typeof body === "object" && !Array.isArray(body) ? Object.keys(body) : ["?"];
+    if (typeof body.allowed !== "boolean" || keys.some((k) => k !== "allowed")) {
+      res.status(400).json({ ok: false, error: "bad_request", field: "allowed" });
+      return;
+    }
+    const header = res.getHeader("X-Request-Id");
+    const requestId = typeof header === "string" ? header : null;
+    try {
+      const r = privacy.set(provider, body.allowed, (deps.now?.() ?? new Date()).toISOString(), requestId);
+      if (r.changed)
+        log(
+          `ai-privacy: ${provider} private data ${r.from ? "allowed" : "off"} -> ${body.allowed ? "allowed" : "off"}`,
+        );
+      res.json({ ok: true, changed: r.changed, ...r.state });
+    } catch (err) {
+      if (err instanceof PrivacyError) {
+        log(`ai-privacy: ${provider} switch refused (${err.code})`);
+        res.status(err.status).json({ ok: false, error: err.code });
+        return;
+      }
+      throw err;
+    }
+  });
 
   router.use((_req: Request, res: Response) => res.status(404).json({ ok: false, error: "not_found" }));
 

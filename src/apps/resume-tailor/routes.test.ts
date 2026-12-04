@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import express from "express";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
@@ -60,7 +60,7 @@ async function setup() {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-  return { call, logs };
+  return { call, logs, root };
 }
 
 describe("resume-tailor routes", () => {
@@ -165,5 +165,116 @@ describe("resume-tailor routes", () => {
 
     // logs carry ids and outcomes, never text
     expect(logs.join("\n")).not.toContain("Acme");
+  });
+});
+
+describe("resume-tailor AI privacy switch", () => {
+  const policyFile = (root: string) => path.join(root, "policy", "private-data.json");
+  const readPolicy = (root: string) =>
+    JSON.parse(readFileSync(policyFile(root), "utf8")) as Record<string, unknown>;
+
+  it("shows every provider off (claude fixed) and refuses to switch until the runner created the policy folder", async () => {
+    const { call, root } = await setup();
+    const res = await call("GET", "/ai-privacy");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({
+      ok: true,
+      installed: false,
+      providers: [
+        { id: "claude", label: "Claude (Anthropic)", privateData: true, fixed: true, enabled: true },
+        { id: "codex", label: "Codex (OpenAI)", privateData: false, fixed: false, enabled: false },
+        { id: "ollama", label: "Ollama (local model)", privateData: false, fixed: false, enabled: false },
+      ],
+      updatedAt: null,
+      history: [],
+    });
+    const put = await call("PUT", "/ai-privacy/codex", { allowed: true });
+    expect(put.status).toBe(503);
+    expect(await put.json()).toEqual({ ok: false, error: "policy_not_installed" });
+    // Never creates the folder itself (it would inherit an ACL the runner does not trust).
+    expect(existsSync(path.join(root, "policy"))).toBe(false);
+  });
+
+  it("switches codex on and off, writes the runner's file, logs and records every change", async () => {
+    const { call, root, logs } = await setup();
+    mkdirSync(path.join(root, "policy"));
+    writeFileSync(
+      path.join(root, "bin", "config.json"),
+      JSON.stringify({ providers: { codex: { enabled: true }, ollama: { enabled: false } } }),
+    );
+    const on = await call("PUT", "/ai-privacy/codex", { allowed: true });
+    expect(on.status).toBe(200);
+    const body = (await on.json()) as Record<string, unknown> & { providers: unknown[]; history: unknown[] };
+    expect(body).toMatchObject({ ok: true, changed: true, installed: true });
+    expect(body.providers[1]).toEqual({
+      id: "codex",
+      label: "Codex (OpenAI)",
+      privateData: true,
+      fixed: false,
+      enabled: true,
+    });
+    expect(readPolicy(root)).toMatchObject({
+      version: 1,
+      providers: { codex: true, ollama: false },
+      updatedBy: "commons-api",
+    });
+    expect(body.history).toEqual([
+      { at: expect.any(String), provider: "codex", allowed: true, requestId: null },
+    ]);
+
+    const again = await call("PUT", "/ai-privacy/codex", { allowed: true });
+    expect(await again.json()).toMatchObject({ changed: false });
+    const off = await call("PUT", "/ai-privacy/codex", { allowed: false });
+    const offBody = (await off.json()) as {
+      history: { allowed: boolean }[];
+      providers: { privateData: boolean }[];
+    };
+    expect(offBody.providers[1]?.privateData).toBe(false);
+    expect(offBody.history.map((h) => h.allowed)).toEqual([false, true]);
+    expect(readPolicy(root)).toMatchObject({ providers: { codex: false, ollama: false } });
+    const lines = readFileSync(path.join(root, "policy", "changes.jsonl"), "utf8")
+      .trim()
+      .split("\n");
+    expect(lines).toHaveLength(2);
+    expect(logs.filter((l) => l.startsWith("ai-privacy:"))).toEqual([
+      "ai-privacy: codex private data off -> allowed",
+      "ai-privacy: codex private data allowed -> off",
+    ]);
+  });
+
+  it("reads a damaged policy as all off (as the runner does) and validates the request", async () => {
+    const { call, root } = await setup();
+    mkdirSync(path.join(root, "policy"));
+    writeFileSync(policyFile(root), JSON.stringify({ version: 2, providers: { codex: true } }));
+    const got = (await (await call("GET", "/ai-privacy")).json()) as {
+      providers: { privateData: boolean }[];
+    };
+    expect(got.providers.map((p) => p.privateData)).toEqual([true, false, false]);
+    writeFileSync(policyFile(root), JSON.stringify({ version: 1, providers: { codex: "true" } }));
+    const got2 = (await (await call("GET", "/ai-privacy")).json()) as {
+      providers: { privateData: boolean }[];
+    };
+    expect(got2.providers[1]?.privateData).toBe(false);
+
+    for (const [p, b, status, error] of [
+      ["/ai-privacy/claude", { allowed: false }, 409, "provider_fixed"],
+      ["/ai-privacy/gemini", { allowed: true }, 404, "not_found"],
+      ["/ai-privacy/codex", { allowed: "yes" }, 400, "bad_request"],
+      ["/ai-privacy/codex", { allowed: true, extra: 1 }, 400, "bad_request"],
+      ["/ai-privacy/codex", [true], 400, "bad_request"],
+    ] as const) {
+      const res = await call("PUT", p, b);
+      expect(res.status, p).toBe(status);
+      expect(((await res.json()) as { error: string }).error).toBe(error);
+    }
+    const pages = await call("PUT", "/ai-privacy/codex", { allowed: true }, "https://vekbui96.github.io");
+    expect(pages.status).toBe(403);
+    expect(readPolicy(root)).toMatchObject({ version: 1, providers: { codex: "true" } });
+
+    // A switch over a damaged file starts from all off.
+    const ollama = await call("PUT", "/ai-privacy/ollama", { allowed: true });
+    expect(ollama.status).toBe(200);
+    expect(readPolicy(root)).toMatchObject({ version: 1, providers: { codex: false, ollama: true } });
   });
 });

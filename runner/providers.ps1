@@ -20,20 +20,45 @@ $script:Providers = @('claude', 'codex', 'ollama')
 $script:BareClaudePattern = '^(@normal|@fallback|claude-[a-z0-9][a-z0-9.-]{1,60})$'
 $script:ProviderModelPatterns = @{
     claude = '^(claude-[a-z0-9][a-z0-9.-]{1,60}|opus|sonnet|haiku)$'
-    codex  = '^[a-z0-9][a-z0-9._-]{0,60}$'
+    codex  = '^[a-z0-9][a-z0-9._-]{0,60}$'   # and on $script:CodexModels, or @default
     ollama = '^[a-z0-9][a-z0-9._/-]{0,80}(:[a-z0-9][a-z0-9._-]{0,40})?$'
 }
 # Providers started as a process under the reduced token (the loop kit's launcher); ollama is an HTTP call.
+# The codex models a type may name: the models Ve's ChatGPT plan lists (~\.codex\models_cache.json,
+# visibility "list", 2026-12-04). gpt-6.2-sol is the default (fast, go-to; config providers.codex.defaultModel,
+# named in a type as codex:@default), gpt-6-luna for cheap or bulk types, gpt-6.2-astra for hard ones. A new
+# model needs a line here and a -BinOnly reinstall.
+$script:CodexModels = @('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol',
+    'gpt-6-luna', 'gpt-5.6-luna')
 $script:ProviderNeedsLauncher = @{ claude = $true; codex = $true; ollama = $false }
 # Defaults for anything config.json's providers block leaves out. dailyRuns 0 = no provider cap.
 $script:ProviderDefaults = @{
     claude = [ordered]@{ enabled = $true; dailyRuns = 0 }
-    codex  = [ordered]@{ enabled = $false; dailyRuns = 20; exe = ''; home = '' }
+    codex  = [ordered]@{ enabled = $false; dailyRuns = 20; exe = ''; home = ''; defaultModel = 'gpt-6.2-sol'; effort = 'low' }
     ollama = [ordered]@{ enabled = $false; dailyRuns = 50; baseUrl = ''; numCtx = 8192; keepAlive = '5m' }
 }
 $script:MaxModelChoices = 4
+# Where `npm i -g @openai/codex` puts the native codex.exe under the user's profile (used when
+# providers.codex.exe is empty, so no user name sits in config.json). The npm .cmd/.ps1 shims and
+# bin\codex.js only start this binary; the runner starts it directly under the reduced token.
+$script:CodexDefaultExe = 'AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe'
+
+# The codex.exe to start: providers.codex.exe, or the npm global install under USERPROFILE.
+function Get-CodexExe {
+    param($Settings, [string]$UserProfile = $env:USERPROFILE)
+    if ("$($Settings.exe)") { return "$($Settings.exe)" }
+    if (-not $UserProfile) { return '' }
+    return (Join-Path $UserProfile $script:CodexDefaultExe)
+}
 # codex exec --json items a tool-less run may show. Anything else (command_execution, file_change,
 # mcp_tool_call, web_search, or a kind this list does not know yet) refuses the run.
+# Codex features turned off on every run (`--disable <name>`; Codex CLI 0.174.0 has them all on by default
+# except memories). Connectors (apps), plugins, skills' MCP installs, memories, browser and computer use,
+# image generation, sub-agents and hooks: none has a place in a tool-less job. 0.174.0 refuses an unknown
+# name ("Unknown feature flag", exit 1), so a renamed feature fails the run (runner_failed) and the
+# self-test, which also checks `codex features list` with these flags, rather than passing silently.
+$script:CodexDisabledFeatures = @('apps', 'plugins', 'remote_plugin', 'plugin_sharing', 'skill_mcp_dependency_install',
+    'memories', 'browser_use', 'computer_use', 'image_generation', 'multi_agent', 'hooks')
 $script:CodexQuietItems = @('agent_message', 'reasoning', 'todo_list', 'error')
 
 # ---------------------------------------------------------------------------------------------------
@@ -57,6 +82,10 @@ function Test-ModelSpec {
     if ($null -eq $x) { return 'is empty' }
     if ($x.Bare) { if ($x.Model -cnotmatch $script:BareClaudePattern) { return "'$Spec' is not a claude model (use provider:model for others)" }; return '' }
     if ($script:Providers -notcontains $x.Provider) { return "'$Spec' names an unknown provider '$($x.Provider)' ($($script:Providers -join ', '))" }
+    if ($x.Provider -eq 'codex') {
+        if ($x.Model -ceq '@default' -or $script:CodexModels -ccontains $x.Model) { return '' }
+        return "'$Spec' is not a codex model on Ve's plan ($($script:CodexModels -join ', '), or codex:@default)"
+    }
     if ($x.Model -cnotmatch $script:ProviderModelPatterns[$x.Provider]) { return "'$Spec' is not a valid $($x.Provider) model" }
     return ''
 }
@@ -107,7 +136,8 @@ function Resolve-TypeCandidates {
         $x = ConvertTo-ModelSpec $c
         if ($null -eq $x) { continue }
         $m = $x.Model
-        if ($m -eq '@normal') { $m = "$($Config.models.normal)" }
+        if ($x.Provider -eq 'codex' -and $m -eq '@default') { $m = "$((Get-ProviderSettings $Config 'codex').defaultModel)" }
+        elseif ($m -eq '@normal') { $m = "$($Config.models.normal)" }
         elseif ($m -eq '@fallback') { $m = "$($Config.models.fallback)" }
         if ($Verdict -eq 'hold' -and $x.Provider -eq 'claude') { continue }
         $out += @{ Provider = $x.Provider; Model = $m; Spec = $x.Spec }
@@ -184,6 +214,8 @@ function Test-ProviderConfig {
             if ($exe -and ($exe -notmatch '^[A-Za-z]:\\' -or $exe -notmatch '(?i)\.exe$')) { $p += 'providers.codex.exe must be an absolute path to a .exe (not the npm .cmd shim)' }
             $hm = "$($s.home)"
             if ($hm -and $hm -notmatch '^[A-Za-z]:\\') { $p += 'providers.codex.home must be an absolute path' }
+            if ($script:CodexModels -cnotcontains "$($s.defaultModel)") { $p += "providers.codex.defaultModel must be one of $($script:CodexModels -join ', ')" }
+            if (@('low', 'medium', 'high') -notcontains "$($s.effort)") { $p += 'providers.codex.effort must be low, medium or high' }
         }
     }
     return $p
@@ -261,15 +293,19 @@ function Complete-AdapterResult {
 # codex (OpenAI Codex CLI on Ve's ChatGPT plan; `codex exec`, no API key). Disabled by default.
 
 # The exact codex arguments. The prompt (type prompt + framed input) comes on stdin ('-').
-# Flags to re-check against the installed Codex CLI before enabling (plan step 2).
+# Checked against Codex CLI 0.174.0 (2026-12-04): --ephemeral keeps no session files under CODEX_HOME,
+# --ignore-user-config skips CODEX_HOME\config.toml (auth.json is still used). Re-check on upgrades.
 function Get-CodexArgs {
     param([string]$Model, [string]$Effort, [string]$WorkDir, [string]$SchemaPath, [string[]]$Tools = @())
     if (@($Tools | Where-Object { $_ }).Count -gt 0) { throw 'codex runs tool-less types only' }
     if (@('low', 'medium', 'high') -notcontains $Effort) { $Effort = 'medium' }
-    $a = @('exec', '--json', '--color', 'never', '--skip-git-repo-check', '--sandbox', 'read-only', '--cd', $WorkDir,
+    $a = @('exec', '--json', '--color', 'never', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config',
+        '--sandbox', 'read-only', '--cd', $WorkDir,
         '--model', $Model, '--output-schema', $SchemaPath,
         '-c', 'approval_policy=never', '-c', 'forced_login_method=chatgpt', '-c', 'tools.web_search=false',
-        '-c', 'mcp_servers={}', '-c', 'project_doc_max_bytes=0', '-c', "model_reasoning_effort=$Effort", '-')
+        '-c', 'mcp_servers={}', '-c', 'project_doc_max_bytes=0', '-c', "model_reasoning_effort=$Effort")
+    foreach ($f in $script:CodexDisabledFeatures) { $a += @('--disable', $f) }
+    $a += '-'
     return , $a
 }
 
@@ -407,4 +443,116 @@ function Read-OllamaReply {
     if ($null -eq $j.message -or $null -eq $j.message.content) { return @{ Status = 'invalid_output'; Text = $null; Usage = $u; Model = $model; Warnings = @() } }
     $w = @(); if ("$($j.done_reason)" -eq 'length') { $w += 'ollama_truncated' }
     return @{ Status = 'ok'; Text = "$($j.message.content)"; Usage = $u; Model = $model; Warnings = $w }
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Private data: which non-claude providers may receive a `private` type's input. Ve's switch, changed at
+# run time (private Commons, resume-tailor "AI privacy") without a reinstall. It lives in
+# <Root>\policy\private-data.json:
+#   { "version": 1, "providers": { "codex": false, "ollama": false }, "updatedAt": "..." }
+# install-runner.ps1 creates policy\ with a protected ACL: SYSTEM and Administrators full (commons-api,
+# LocalSystem, is the only writer; or its NT SERVICE\ account later), Ve read only. So nothing running
+# as Ve, the runner's job sessions included, can switch a provider on.
+# Fail closed: a missing, unreadable, invalid or untrusted file (owner or a writer other than SYSTEM,
+# Administrators or an NT SERVICE\ account; a reparse point) means every provider below is off. Claude
+# is the baseline and always may (it already gets private data today); a provider not listed here
+# (gemini later) is off until it is added here and in commons-api.
+
+$script:PrivateDataProviders = @('codex', 'ollama')
+# Rights that let a principal change a file or folder, its ACL or owner, or swap its children: WriteData/
+# AddFile 0x2, AppendData/AddSubdirectory 0x4, WriteEA 0x10, DeleteChild 0x40, WriteAttributes 0x100,
+# DELETE 0x10000, WRITE_DAC 0x40000, WRITE_OWNER 0x80000, GENERIC_ALL 0x10000000, GENERIC_WRITE 0x40000000.
+$script:PolicyWriteMask = [int64]0x500D0156
+
+# '' when a SID may own or write the policy: SYSTEM, Administrators or a per-service SID (NT SERVICE\*).
+function Test-PolicyWriterSid {
+    param([string]$Sid)
+    return ($Sid -eq 'S-1-5-18' -or $Sid -eq 'S-1-5-32-544' -or $Sid -match '^S-1-5-80-[0-9-]+$')
+}
+
+# '' when the owner and every Allow entry that applies to the object are trusted writers or grant no
+# write right, else the first reason. Entries: @{ Sid; Rights (int64); Allow (bool); InheritOnly (bool) }.
+function Get-PolicyAclProblem {
+    param([string]$Owner, [AllowEmptyCollection()][object[]]$Entries)
+    if (-not (Test-PolicyWriterSid $Owner)) { return "owner $Owner is not SYSTEM, Administrators or a service" }
+    foreach ($e in @($Entries | Where-Object { $null -ne $_ })) {
+        if (-not $e.Allow -or $e.InheritOnly) { continue }
+        if (([int64]$e.Rights -band $script:PolicyWriteMask) -eq 0) { continue }
+        if (-not (Test-PolicyWriterSid "$($e.Sid)")) { return "$($e.Sid) may write it" }
+    }
+    return ''
+}
+
+# The owner SID and entries of a file or folder's ACL (Windows), in Get-PolicyAclProblem's shape.
+function Get-PathAclEntries {
+    param([string]$Path)
+    $acl = Get-Acl -LiteralPath $Path
+    $sidType = [Security.Principal.SecurityIdentifier]
+    $entries = @(foreach ($r in $acl.GetAccessRules($true, $true, $sidType)) {
+            $v = [int64][int]$r.FileSystemRights
+            if ($v -lt 0) { $v += 4294967296 }
+            @{ Sid = $r.IdentityReference.Value; Rights = $v; Allow = ("$($r.AccessControlType)" -eq 'Allow')
+                InheritOnly = (([int]$r.PropagationFlags -band [int][Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) }
+        })
+    return @{ Owner = $acl.GetOwner($sidType).Value; Entries = $entries }
+}
+
+# @{ Allowed = @{ codex = $bool; ollama = $bool }; Problem = '' | private_policy_missing |
+# private_policy_untrusted | private_policy_invalid | private_policy_unreadable; Detail }. Any problem
+# leaves every provider off. -CheckAcl $false is for tests only (run-job.ps1 -Direct).
+function Read-PrivateDataPolicy {
+    param([string]$Dir, [bool]$CheckAcl = $true)
+    $off = { $a = @{}; foreach ($p in $script:PrivateDataProviders) { $a[$p] = $false }; $a }
+    $r = @{ Allowed = (& $off); Problem = ''; Detail = '' }
+    $file = Join-Path $Dir 'private-data.json'
+    try {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $r.Problem = 'private_policy_missing'; return $r }
+        if ($CheckAcl) {
+            foreach ($p in @($Dir, $file)) {
+                $item = Get-Item -LiteralPath $p -Force
+                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $r.Problem = 'private_policy_untrusted'; $r.Detail = "$p is a reparse point"; return $r }
+                $a = Get-PathAclEntries $p
+                $why = Get-PolicyAclProblem $a.Owner $a.Entries
+                if ($why) { $r.Problem = 'private_policy_untrusted'; $r.Detail = "${p}: $why"; return $r }
+            }
+        }
+        $j = $null
+        try { $j = [IO.File]::ReadAllText($file).TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { $j = $null }
+        if ($null -eq $j -or $j.GetType().FullName -ne 'System.Management.Automation.PSCustomObject' -or
+            ($j.version -isnot [int] -and $j.version -isnot [long]) -or $j.version -ne 1 -or
+            $null -eq $j.providers -or $j.providers.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') {
+            $r.Problem = 'private_policy_invalid'; return $r
+        }
+        foreach ($p in $script:PrivateDataProviders) {
+            if ($j.providers.PSObject.Properties.Name -contains $p -and $j.providers.$p -is [bool] -and $j.providers.$p -eq $true) { $r.Allowed[$p] = $true }
+        }
+        return $r
+    } catch {
+        return @{ Allowed = (& $off); Problem = 'private_policy_unreadable'; Detail = "$($_.Exception.GetType().Name)" }
+    }
+}
+
+# True unless the type is exactly 'public' (fail closed: anything else is treated as private).
+function Test-PrivateType { param($Type) return ("$($Type.sensitivity)" -ne 'public') }
+
+# A private type's candidates without the providers that may not receive private data. Claude always
+# stays. Reads the policy only when a non-claude candidate is there, so a claude-only type never reads
+# it. Returns @{ Allowed; Warnings ('codex_private_not_allowed', then the policy problem if any);
+# Problem; Detail }.
+function Select-PrivateCandidates {
+    param([AllowEmptyCollection()][object[]]$Candidates, $Type, [string]$PolicyDir, [bool]$CheckAcl = $true)
+    $all = @($Candidates | Where-Object { $null -ne $_ })
+    $r = @{ Allowed = $all; Warnings = @(); Problem = ''; Detail = '' }
+    if (-not (Test-PrivateType $Type)) { return $r }
+    if (@($all | Where-Object { $_.Provider -ne 'claude' }).Count -eq 0) { return $r }
+    $policy = Read-PrivateDataPolicy -Dir $PolicyDir -CheckAcl $CheckAcl
+    $keep = @(); $warn = @()
+    foreach ($c in $all) {
+        if ($c.Provider -eq 'claude' -or ($policy.Allowed.ContainsKey($c.Provider) -and $policy.Allowed[$c.Provider] -eq $true)) { $keep += $c; continue }
+        $w = "$($c.Provider)_private_not_allowed"
+        if ($warn -notcontains $w) { $warn += $w }
+    }
+    if ($warn.Count -gt 0 -and $policy.Problem) { $warn += $policy.Problem }
+    $r.Allowed = $keep; $r.Warnings = $warn; $r.Problem = $policy.Problem; $r.Detail = $policy.Detail
+    return $r
 }

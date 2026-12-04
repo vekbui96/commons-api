@@ -123,7 +123,13 @@ describe.skipIf(!available)("runner/lib.ps1 job types", () => {
       ok: string[];
       problems: string[];
     };
-    expect(out.shipped).toEqual(["resume.analyse", "resume.rewrite", "runner.ping"]);
+    expect(out.shipped).toEqual([
+      "resume.analyse",
+      "resume.rewrite",
+      "runner.ping",
+      "runner.pingcodex",
+      "runner.privatecheck",
+    ]);
     expect(out.shippedProblems).toEqual([]);
     expect(out.ok).toEqual(["hub.ok", "hub.web"]);
     const problems = out.problems.join("\n");

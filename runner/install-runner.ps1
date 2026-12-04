@@ -30,11 +30,15 @@
   pinned by hash in kit.lock.json), which must read back elevated=0, Administrators deny-only and
   Medium integrity, or claude is never resumed.
 
-  -SelfTest [-Lane interactive|background|both]: one canned, fake-data run per lane through the real
-  task (interactive: resume.analyse; background: runner.ping on Haiku). Checks the outcome is ok
+  -SelfTest [-Lane interactive|background|both]: canned, fake-data runs through the real tasks
+  (interactive: resume.analyse; background: runner.ping on Haiku, runner.pingcodex on codex when codex is
+  on, and runner.privatecheck: a private type naming only codex must end provider_not_allowed while codex
+  may not receive private data). Checks the outcome is ok
   (so the tools, MCP and apiKeySource checks passed), the claude token was reduced and the work dir
   is gone. Each counts one run toward its type's daily cap.
-  -BinOnly: re-copy bin\ (scripts, config, types) and nothing else.
+  Every install and -BinOnly also (re)creates <Root>\policy\ (Ve's private-data switch; Install-PrivacyPolicy)
+  with its protected ACL, keeping Ve's current choice.
+  -BinOnly: re-copy bin\ (scripts, config, types) and the policy folder's ACL, nothing else.
   -BinOnly -SelfTest: re-copy bin\, then the self-test on -Lane (default both); if any check fails,
   bin\ is restored from bin.prev\ (the bin\ that was there before) and the script stops with an error.
   Copy-Bin refuses a config.json whose providers block is invalid (unknown provider, bad cap, an
@@ -96,6 +100,45 @@ function Set-BinAcl {
     New-Item -ItemType Directory -Path $Path -Force | Out-Null
     & icacls.exe $Path /inheritance:r /grant:r @binGrants /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path" }
+}
+
+# <Root>\policy\: Ve's private-data switch (private-data.json) and its change log (changes.jsonl), written
+# by commons-api only. Protected ACL: SYSTEM and Administrators full, the service account modify when it is
+# an NT SERVICE\ account, Ve read and execute. Never resets Ve's choice: an existing private-data.json is
+# kept; a missing one starts with every provider off. Verified with the runner's own trust check.
+function Install-PrivacyPolicy {
+    $dir = Join-Path $Root 'policy'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $prop = [Security.AccessControl.PropagationFlags]::None
+    $ds = New-Object Security.AccessControl.DirectorySecurity
+    $ds.SetAccessRuleProtection($true, $false)
+    $ds.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    $grant = { param([string]$s, [string]$r)
+        $ds.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $s), [Security.AccessControl.FileSystemRights]$r, $inh, $prop, 'Allow'))) }
+    & $grant 'S-1-5-18' 'FullControl'
+    & $grant 'S-1-5-32-544' 'FullControl'
+    & $grant $sid 'ReadAndExecute'
+    if ($svcSid -ne 'S-1-5-18') {
+        if ($svcSid -match '^S-1-5-80-') { & $grant $svcSid 'Modify' }
+        else { & $grant $svcSid 'ReadAndExecute'; Write-Warning "$ServiceAccount is not SYSTEM or an NT SERVICE\ account: it may read the private-data switch but not change it" }
+    }
+    Set-Acl -LiteralPath $dir -AclObject $ds
+    $file = Join-Path $dir 'private-data.json'
+    if (-not (Test-Path -LiteralPath $file)) {
+        $init = [ordered]@{ version = 1; providers = [ordered]@{ codex = $false; ollama = $false }; updatedAt = (Get-Date).ToUniversalTime().ToString('o'); updatedBy = 'install' }
+        [IO.File]::WriteAllText($file, (ConvertTo-Json -InputObject $init -Depth 5), (New-Object Text.UTF8Encoding $false))
+        Write-Host "created $file (every non-claude provider off)"
+    }
+    # Files inside take the folder's ACL and an Administrators owner (drops anything added by hand).
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Force)) {
+        & icacls.exe $f.FullName /reset /C /Q | Out-Null
+        & icacls.exe $f.FullName /setowner '*S-1-5-32-544' /C /Q | Out-Null
+    }
+    $pol = Read-PrivateDataPolicy -Dir $dir -CheckAcl $true
+    if ($pol.Problem) { throw "private-data policy at $dir is not trusted after install: $($pol.Problem) $($pol.Detail)" }
+    $state = @($script:PrivateDataProviders | ForEach-Object { "$_=$(if ($pol.Allowed[$_]) { 'allowed' } else { 'off' })" })
+    Write-Host "private data (claude always): $($state -join ', ')  [$file; Ve flips it in private Commons]"
 }
 
 # Every type folder to install, validated. Returns @{ <name> = <dir> }; throws on any problem.
@@ -263,18 +306,27 @@ function Invoke-SelfTestInteractive {
         }) 'interactive'
 }
 
-function Invoke-SelfTestBackground {
+# Queues one v2 self-test run of a type on the background lane, starts the lane and returns the result.
+function Invoke-SelfTestRun {
+    param([string]$TypeName, [string]$Tag)
     $t = $Tasks.background
     if (-not (Get-Task $t)) { throw "$($t.Path)$($t.Name) is not registered; install first." }
     $runId = "r_st$(New-SelfTestId)"
-    $job = [ordered]@{ version = 2; runId = $runId; type = 'runner.ping'; idempotencyKey = $runId; input = @{ word = 'ping' } }
+    $job = [ordered]@{ version = 2; runId = $runId; type = $TypeName; idempotencyKey = $runId; input = @{ word = 'ping' } }
     $dir = Join-Path $Root 'queue\selftest'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $file = Join-Path $dir "$runId.json"
     [IO.File]::WriteAllText("$file.tmp", ($job | ConvertTo-Json -Depth 5 -Compress)); Move-Item "$file.tmp" $file -Force
-    Write-Host "[background] self-test run $runId queued; starting $($t.Path)$($t.Name)"
+    Write-Host "[$Tag] self-test run $runId ($TypeName) queued; starting $($t.Path)$($t.Name)"
     Start-ScheduledTask -TaskPath $t.Path -TaskName $t.Name
     $r = Wait-Result -Out (Join-Path $Root "out\selftest\$runId.json") -QueueFile $file
+    $r | Add-Member -NotePropertyName selfTestRunId -NotePropertyValue $runId -Force
+    return $r
+}
+
+function Invoke-SelfTestBackground {
+    $r = Invoke-SelfTestRun 'runner.ping' 'background'
+    $runId = $r.selfTestRunId
     Show-Checks $r ([ordered]@{
             'outcome ok (tools, MCP and apiKeySource checked by the runner)' = ($r.outcome -eq 'ok')
             'claude was started'                                             = ($r.started -eq $true)
@@ -288,12 +340,66 @@ function Invoke-SelfTestBackground {
         }) 'background'
 }
 
+# codex exec under the reduced token on Ve's ChatGPT sign-in (skipped while codex is off in config.json).
+function Invoke-SelfTestCodex {
+    $cfg = [IO.File]::ReadAllText((Join-Path $Bin 'config.json')) | ConvertFrom-Json
+    if ((Get-ProviderSettings $cfg 'codex').enabled -ne $true) { Write-Host '[codex] skipped: providers.codex.enabled is false'; return }
+    # Every feature the runner disables must exist in the installed codex and read back false.
+    $exe = Get-CodexExe (Get-ProviderSettings $cfg 'codex')
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "[codex] codex.exe not found at $exe" }
+    $fargs = @(); foreach ($f in $script:CodexDisabledFeatures) { $fargs += @('--disable', $f) }
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # PS 5.1 wraps native stderr lines as errors
+    try { $flist = @(& $exe @fargs features list 2>&1 | ForEach-Object { "$_" }) } finally { $ErrorActionPreference = $eap }
+    if ($LASTEXITCODE -ne 0) { throw "[codex] codex refused the --disable list: $(($flist | Select-Object -First 2) -join ' ')" }
+    foreach ($f in $script:CodexDisabledFeatures) {
+        $row = @($flist | Where-Object { $_ -match "^$([regex]::Escape($f))\s" })
+        if ($row.Count -ne 1 -or $row[0] -notmatch '\sfalse\s*$') { throw "[codex] feature $f is not off with --disable (codex features list)" }
+    }
+    Write-Host "[codex] features off: $($script:CodexDisabledFeatures -join ', ')"
+    $r = Invoke-SelfTestRun 'runner.pingcodex' 'codex'
+    $runId = $r.selfTestRunId
+    if ($r.outcome -ne 'ok') { Write-Host "[codex] warnings: $(@($r.warnings) -join ', '); see $Root\logs\runner.log" }
+    Show-Checks $r ([ordered]@{
+            'outcome ok'                                         = ($r.outcome -eq 'ok')
+            'provider codex, model gpt-6.2-sol'                  = ("$($r.provider)" -eq 'codex' -and "$($r.model)" -eq 'gpt-6.2-sol')
+            'codex was started'                                  = ($r.started -eq $true)
+            'codex token elevated=0'                             = ("$($r.tokenState)" -match '^elevated=0 ')
+            'codex token Administrators deny-only'               = ("$($r.tokenState)" -match '(^| )adminState=deny-only( |$)')
+            'codex token reduced (Medium, standard privileges)'  = (Test-TokenReduced "$($r.tokenState)")
+            'no tool, MCP or app items (no codex_tool:*)'        = (@($r.warnings | Where-Object { "$_" -like 'codex_tool:*' }).Count -eq 0)
+            'no API key, no fallback (no warnings)'              = (@($r.warnings).Count -eq 0)
+            'work dir removed'                                   = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
+            'ping answered'                                      = ("$($r.output.reply)" -match '(?i)^\s*ping\s*$')
+        }) 'codex'
+}
+
+# The private-data switch: the policy is installed and trusted, and while codex may not receive private
+# data a private type that names only codex never reaches it (provider_not_allowed, nothing started).
+function Invoke-SelfTestPrivate {
+    $pol = Read-PrivateDataPolicy -Dir (Join-Path $Root 'policy') -CheckAcl $true
+    if ($pol.Problem) { throw "private-data policy: $($pol.Problem) $($pol.Detail)" }
+    if ($pol.Allowed.codex -eq $true) { Write-Host '[private] codex may receive private data (Ve switched it on): the never-reaches-codex run is skipped'; return }
+    $r = Invoke-SelfTestRun 'runner.privatecheck' 'private'
+    $w = @($r.warnings | ForEach-Object { "$_" })
+    Show-Checks $r ([ordered]@{
+            'outcome provider_not_allowed'                     = ($r.outcome -eq 'provider_not_allowed')
+            'nothing started, no provider'                     = ($r.started -eq $false -and $null -eq $r.provider)
+            'warning codex_private_not_allowed'                = ($w -contains 'codex_private_not_allowed')
+            'the runner trusts the policy (no private_policy_*)' = (@($w | Where-Object { $_ -like 'private_policy_*' }).Count -eq 0)
+        }) 'private'
+}
+
+function Invoke-SelfTests {
+    if ($Lane -ne 'background') { Invoke-SelfTestInteractive }
+    if ($Lane -ne 'interactive') { Invoke-SelfTestBackground; Invoke-SelfTestCodex; Invoke-SelfTestPrivate }
+}
+
 if ($BinOnly) {
+    Install-PrivacyPolicy
     Copy-Bin
     if (-not $SelfTest) { return }
     try {
-        if ($Lane -ne 'background') { Invoke-SelfTestInteractive }
-        if ($Lane -ne 'interactive') { Invoke-SelfTestBackground }
+        Invoke-SelfTests
     } catch {
         Write-Host "self-test failed: $($_.Exception.Message)"
         Restore-BinPrev
@@ -303,8 +409,7 @@ if ($BinOnly) {
     return
 }
 if ($SelfTest) {
-    if ($Lane -ne 'background') { Invoke-SelfTestInteractive }
-    if ($Lane -ne 'interactive') { Invoke-SelfTestBackground }
+    Invoke-SelfTests
     return
 }
 
@@ -322,6 +427,7 @@ foreach ($p in @($Root, $Bin)) {
 foreach ($d in 'queue', 'out', 'work', 'state', 'logs', 'queue\hub', 'queue\selftest', 'out\hub', 'out\selftest', 'state\ratelimit') {
     New-Item -ItemType Directory -Path (Join-Path $Root $d) -Force | Out-Null
 }
+Install-PrivacyPolicy
 Copy-Bin
 Write-Host "ACL on ${Root}:"; & icacls.exe $Root
 Write-Host "ACL on ${Bin}:"; & icacls.exe $Bin

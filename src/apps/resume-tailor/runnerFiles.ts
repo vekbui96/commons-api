@@ -104,6 +104,11 @@ export const RUN_OUTCOMES = [
   "runner_misconfigured",
   "cancelled",
   "runner_failed",
+  // Provider layer (runner/providers.ps1). They end the job as failed with this error; with the
+  // resume types claude-only they do not arise today.
+  "provider_off",
+  "provider_unavailable",
+  "provider_not_allowed",
 ] as const;
 export type RunOutcome = (typeof RUN_OUTCOMES)[number];
 
