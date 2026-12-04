@@ -48,7 +48,8 @@ function Get-CodexExe {
     param($Settings, [string]$UserProfile = $env:USERPROFILE)
     if ("$($Settings.exe)") { return "$($Settings.exe)" }
     if (-not $UserProfile) { return '' }
-    return (Join-Path $UserProfile $script:CodexDefaultExe)
+    # A Windows path, built as a string (Join-Path would look for the drive, which fails off Windows).
+    return ($UserProfile.TrimEnd('\') + '\' + $script:CodexDefaultExe)
 }
 # codex exec --json items a tool-less run may show. Anything else (command_execution, file_change,
 # mcp_tool_call, web_search, or a kind this list does not know yet) refuses the run.
