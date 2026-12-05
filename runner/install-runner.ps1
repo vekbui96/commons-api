@@ -33,7 +33,8 @@
   -SelfTest [-Lane interactive|background|both]: canned, fake-data runs through the real tasks
   (interactive: resume.analyse; background: runner.ping on Haiku, runner.pingcodex on codex when codex is
   on, and runner.privatecheck: a private type naming only codex must end provider_not_allowed while codex
-  may not receive private data). Checks the outcome is ok
+  may not receive private data; runner.pinggemini on gemini when gemini is on; runner.privategemini, a
+  private type naming only gemini, must always end provider_not_allowed). Checks the outcome is ok
   (so the tools, MCP and apiKeySource checks passed), the claude token was reduced and the work dir
   is gone. Each counts one run toward its type's daily cap.
   Every install and -BinOnly also (re)creates <Root>\policy\ (Ve's private-data switch; Install-PrivacyPolicy)
@@ -176,7 +177,7 @@ function Copy-Bin {
         Copy-Item -Path (Join-Path $Bin '*') -Destination $BinPrev -Recurse -Force
     }
     Set-BinAcl $Bin
-    $want = @('run-job.ps1', 'lib.ps1', 'providers.ps1', 'LowRights.cs', 'kit.lock.json', 'verify-kit.ps1', 'config.json', 'types')
+    $want = @('run-job.ps1', 'lib.ps1', 'providers.ps1', 'LowRights.cs', 'kit.lock.json', 'verify-kit.ps1', 'config.json', $script:GeminiPolicyFile, 'types')
     foreach ($f in @($want | Where-Object { $_ -ne 'types' })) { Copy-Item -LiteralPath (Join-Path $Here $f) -Destination $Bin -Force }
     $tDir = Join-Path $Bin 'types'
     New-Item -ItemType Directory -Path $tDir -Force | Out-Null
@@ -389,9 +390,44 @@ function Invoke-SelfTestPrivate {
         }) 'private'
 }
 
+# The Gemini CLI under the reduced token on Ve's Google sign-in, every tool denied (skipped while gemini is
+# off in config.json; gemini-signin.ps1 -Check proves the sign-in before Ve turns it on).
+function Invoke-SelfTestGemini {
+    $cfg = [IO.File]::ReadAllText((Join-Path $Bin 'config.json')) | ConvertFrom-Json
+    $set = Get-ProviderSettings $cfg 'gemini'
+    if ($set.enabled -ne $true) { Write-Host '[gemini] skipped: providers.gemini.enabled is false'; return }
+    $r = Invoke-SelfTestRun 'runner.pinggemini' 'gemini'
+    $runId = $r.selfTestRunId
+    if ($r.outcome -ne 'ok') { Write-Host "[gemini] warnings: $(@($r.warnings) -join ', '); see $Root\logs\runner.log" }
+    Show-Checks $r ([ordered]@{
+            'outcome ok'                                         = ($r.outcome -eq 'ok')
+            'provider gemini'                                    = ("$($r.provider)" -eq 'gemini')
+            'gemini was started'                                 = ($r.started -eq $true)
+            'gemini token elevated=0'                            = ("$($r.tokenState)" -match '^elevated=0 ')
+            'gemini token Administrators deny-only'              = ("$($r.tokenState)" -match '(^| )adminState=deny-only( |$)')
+            'gemini token reduced (Medium, standard privileges)' = (Test-TokenReduced "$($r.tokenState)")
+            'no tool calls, policy loaded (no gemini_tool:* / gemini_policy)' = (@($r.warnings | Where-Object { "$_" -like 'gemini_tool:*' -or "$_" -eq 'gemini_policy' }).Count -eq 0)
+            'no fallback (no warnings)'                          = (@($r.warnings).Count -eq 0)
+            'work dir removed (session files and creds copy)'    = (-not (Test-Path -LiteralPath (Join-Path $Root "work\$runId")))
+            'ping answered'                                      = ("$($r.output.reply)" -match '(?i)^\s*ping\s*$')
+        }) 'gemini'
+}
+
+# Gemini never gets private data: a private type naming only gemini ends provider_not_allowed with nothing
+# started, whatever the policy file says. Runs every time (it never reaches a model).
+function Invoke-SelfTestPrivateGemini {
+    $r = Invoke-SelfTestRun 'runner.privategemini' 'private-gemini'
+    $w = @($r.warnings | ForEach-Object { "$_" })
+    Show-Checks $r ([ordered]@{
+            'outcome provider_not_allowed'      = ($r.outcome -eq 'provider_not_allowed')
+            'nothing started, no provider'      = ($r.started -eq $false -and $null -eq $r.provider)
+            'warning gemini_private_not_allowed' = ($w -contains 'gemini_private_not_allowed')
+        }) 'private-gemini'
+}
+
 function Invoke-SelfTests {
     if ($Lane -ne 'background') { Invoke-SelfTestInteractive }
-    if ($Lane -ne 'interactive') { Invoke-SelfTestBackground; Invoke-SelfTestCodex; Invoke-SelfTestPrivate }
+    if ($Lane -ne 'interactive') { Invoke-SelfTestBackground; Invoke-SelfTestCodex; Invoke-SelfTestPrivate; Invoke-SelfTestGemini; Invoke-SelfTestPrivateGemini }
 }
 
 if ($BinOnly) {

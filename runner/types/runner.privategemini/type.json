@@ -1,0 +1,23 @@
+{
+  "_readme": "Gemini never gets private data (Ve, 2026-12-04; no switch exists for it). A private type that names only gemini must end provider_not_allowed before any provider starts, whatever policy/private-data.json says. install-runner.ps1 -SelfTest runs it every time (it never reaches a model).",
+  "callers": ["selftest"],
+  "priority": "low",
+  "lane": "background",
+  "models": {
+    "normal": "gemini:@default",
+    "no-opus": "gemini:@default",
+    "unknown": "gemini:@default",
+    "hold": "gemini:@default"
+  },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 2,
+  "maxBudgetUsd": 0.05,
+  "dailyCap": 6,
+  "capGroup": "runner.privategemini",
+  "tools": [],
+  "sensitivity": "private",
+  "input": [{ "name": "word", "maxChars": 100, "required": true }],
+  "requiredKeys": ["reply"],
+  "nonEmptyKeys": []
+}

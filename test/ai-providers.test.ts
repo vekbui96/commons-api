@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -28,6 +29,7 @@ const TYPES = path.join(ROOT, "runner", "types");
 const FAKE_CLAUDE = path.join(ROOT, "test", "fixtures", "fake-claude.mjs");
 const FAKE_CODEX = path.join(ROOT, "test", "fixtures", "fake-codex.mjs");
 const FAKE_OLLAMA = path.join(ROOT, "test", "fixtures", "fake-ollama.mjs");
+const FAKE_GEMINI = path.join(ROOT, "test", "fixtures", "fake-gemini.mjs");
 const SHELL = process.platform === "win32" ? "powershell.exe" : "pwsh";
 const available = spawnSync(SHELL, ["-NoProfile", "-Command", "exit 0"]).status === 0;
 
@@ -205,7 +207,7 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
       unknown
     >;
     expect(out.shipped).toBe(0);
-    expect(out.on).toEqual([true, true, false]);
+    expect(out.on).toEqual([true, true, false, false]);
     expect(out.urls).toEqual(["ok", "ok", "ok", "ok", "ok", "ok", "no", "no", "no", "no", "no", "no", "no"]);
     expect(out.enabledNoUrl).toEqual(["providers.ollama.baseUrl is not set"]);
     expect(String(out.badUrlOff)).toContain("not an IP on loopback, LAN or tailnet");
@@ -427,11 +429,12 @@ function runnerRoot({ verdict = "normal", providers = {} as Providers } = {}) {
     string,
     unknown
   > & { providers: Providers };
-  // Tests start with codex off and a codex home that does not exist (never Ve's real sign-in);
-  // a test that wants codex passes enabled + home.
+  // Tests start with codex and gemini off and homes that do not exist (never Ve's real sign-ins);
+  // a test that wants one passes enabled + home.
   const merged: Providers = {
     ...config.providers,
     codex: { ...(config.providers.codex ?? {}), enabled: false, home: path.join(root, "no-codex-home") },
+    gemini: { ...(config.providers.gemini ?? {}), enabled: false, home: path.join(root, "no-gemini-home") },
   };
   for (const [k, v] of Object.entries(providers)) merged[k] = { ...(merged[k] ?? {}), ...v };
   const configPath = path.join(root, "config.json");
@@ -482,6 +485,10 @@ function runLane(
       process.execPath,
       "-CodexPrefix",
       FAKE_CODEX,
+      "-GeminiExe",
+      process.execPath,
+      "-GeminiPrefix",
+      FAKE_GEMINI,
       "-Direct",
       "-Lane",
       lane,
@@ -498,6 +505,10 @@ function runLane(
         ...process.env,
         OPENAI_API_KEY: "should-be-removed",
         ANTHROPIC_API_KEY: "should-be-removed",
+        GEMINI_API_KEY: "should-be-removed",
+        GOOGLE_API_KEY: "should-be-removed",
+        GEMINI_SANDBOX: "docker",
+        NODE_OPTIONS: "--no-warnings",
         ...env,
       },
       timeout: 120_000,
@@ -1001,3 +1012,402 @@ describe.skipIf(process.platform !== "win32")(
     });
   },
 );
+
+// ---- gemini (the Gemini CLI on Ve's Google sign-in; runner-only, never private data) --------------
+
+// A runner Gemini home with a Login with Google sign-in (fake tokens), or service-account credentials.
+function geminiHome(kind: "oauth" | "service" | "none" = "oauth") {
+  const home = tempDir("ai-gemini-home-");
+  mkdirSync(path.join(home, ".gemini"));
+  if (kind !== "none")
+    writeFileSync(
+      path.join(home, ".gemini", "oauth_creds.json"),
+      JSON.stringify(
+        kind === "oauth"
+          ? { access_token: "fake", refresh_token: "fake-refresh", token_type: "Bearer", expiry_date: 1 }
+          : { type: "service_account", client_email: "x@example.invalid", private_key: "fake" },
+      ),
+    );
+  return home;
+}
+
+describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, () => {
+  it("lets any type name gemini models (primary or fallback), refuses unknown ones and tools", () => {
+    const dir = tempDir("ai-gemini-types-");
+    writeType(dir, "hub.gemini", hubType({ normal: "gemini:gemini-2.5-pro", hold: "gemini:@default" }));
+    writeType(
+      dir,
+      "hub.geminifallback",
+      hubType({ normal: ["claude-haiku-5-5", "gemini:gemini-2.5-flash"] }),
+    );
+    writeType(dir, "hub.geminibad", hubType({ normal: "gemini:gpt-6.2-sol" }));
+    writeType(dir, "hub.geminitool", hubType({ normal: "gemini:gemini-2.5-flash" }, { tools: ["WebFetch"] }));
+    const out = ps(`
+      $t = Get-AiTypes ${q(dir)}
+      $cfg = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
+      @{ ok = @($t.Types.Keys | Sort-Object); problems = @($t.Problems)
+         def = @(Resolve-TypeCandidates $t.Types['hub.gemini'] 'hold' $cfg | ForEach-Object { "$($_.Provider)|$($_.Model)" }) } | ConvertTo-Json -Depth 4`) as {
+      ok: string[];
+      problems: string[];
+      def: string[];
+    };
+    expect(out.ok).toEqual(["hub.gemini", "hub.geminifallback"]);
+    const p = out.problems.join("\n");
+    expect(p).toContain(
+      "hub.geminibad: models.normal 'gemini:gpt-6.2-sol' is not a gemini model the Gemini CLI offers",
+    );
+    expect(p).toContain(
+      "hub.geminitool: models.normal 'gemini:gemini-2.5-flash': only claude can run a type with tools",
+    );
+    expect(out.def).toEqual(["gemini|gemini-2.5-flash"]);
+  });
+
+  it("checks the gemini config block and builds the default paths without a user name", () => {
+    const cfg = (providers: object) => q(JSON.stringify({ providers }));
+    const out = ps(`
+      $shipped = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
+      $s = Get-ProviderSettings $shipped 'gemini'
+      @{ enabled = $s.enabled; model = $s.defaultModel
+         shim = @(Test-ProviderConfig (${cfg({ gemini: { exe: "C:\\npm\\gemini.cmd" } })} | ConvertFrom-Json))
+         script = @(Test-ProviderConfig (${cfg({ gemini: { script: "gemini.js" } })} | ConvertFrom-Json))
+         home = @(Test-ProviderConfig (${cfg({ gemini: { home: "relative" } })} | ConvertFrom-Json))
+         model2 = @(Test-ProviderConfig (${cfg({ gemini: { defaultModel: "gpt-x" } })} | ConvertFrom-Json))
+         exe = Get-GeminiExe $s 'C:\\Program Files'
+         js = Get-GeminiScript $s 'C:\\Users\\someone'
+         dir = Get-GeminiHome $s 'C:\\Users\\someone' } | ConvertTo-Json -Depth 4`) as Record<
+      string,
+      unknown
+    >;
+    expect(out.enabled).toBe(false);
+    expect(out.model).toBe("gemini-2.5-flash");
+    expect(String(out.shim)).toContain("providers.gemini.exe must be an absolute path to node.exe");
+    expect(String(out.script)).toContain("providers.gemini.script must be an absolute path");
+    expect(String(out.home)).toContain("providers.gemini.home must be an absolute path");
+    expect(String(out.model2)).toContain("providers.gemini.defaultModel must be one of");
+    expect(out.exe).toBe("C:\\Program Files\\nodejs\\node.exe");
+    expect(out.js).toBe(
+      "C:\\Users\\someone\\AppData\\Roaming\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js",
+    );
+    expect(out.dir).toBe("C:\\Users\\someone\\.gemini-runner");
+  });
+
+  it("builds a headless, tool-less gemini call with the deny-all admin policy", () => {
+    const out = ps(`
+      $a = Get-GeminiArgs -Model 'gemini-2.5-pro' -PolicyPath 'C:\\bin\\gemini-policy.toml'
+      $bad = $null; try { Get-GeminiArgs -Model 'm' -PolicyPath 'p' -Tools @('WebSearch') | Out-Null } catch { $bad = 'refused' }
+      $settings = $script:GeminiSettingsJson | ConvertFrom-Json
+      @{ args = @($a); bad = $bad; settings = $settings
+         sys = New-GeminiSystemPrompt -SystemPrompt "Do it.\`n" -SchemaJson '{"type":"object"}'
+         policy = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "gemini-policy.toml"))}) } | ConvertTo-Json -Depth 8`) as {
+      args: string[];
+      bad: string;
+      settings: Record<string, Record<string, unknown>>;
+      sys: string;
+      policy: string;
+    };
+    expect(out.args).toEqual([
+      "-p",
+      expect.stringContaining("JSON object only"),
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-2.5-pro",
+      "--skip-trust",
+      "--approval-mode",
+      "default",
+      "--extensions",
+      "none",
+      "--allowed-mcp-server-names",
+      "__none__",
+      "--admin-policy",
+      "C:\\bin\\gemini-policy.toml",
+    ]);
+    expect(out.args).not.toContain("--yolo");
+    expect(out.bad).toBe("refused");
+    expect(out.settings.security).toMatchObject({
+      auth: { selectedType: "oauth-personal", enforcedType: "oauth-personal" },
+      disableYoloMode: true,
+    });
+    expect(out.settings.telemetry).toEqual({ enabled: false, logPrompts: false });
+    expect(out.settings.privacy).toEqual({ usageStatisticsEnabled: false });
+    expect(out.settings.admin).toMatchObject({ extensions: { enabled: false }, mcp: { enabled: false } });
+    expect(out.settings.mcpServers).toEqual({});
+    expect(out.sys).toMatch(
+      /^Do it\.\n\n---\n\nOutput: reply with exactly one JSON object[\s\S]*\{"type":"object"\}\n$/,
+    );
+    expect(out.policy).toMatch(/toolName = "\*"\s*\ndecision = "deny"\s*\npriority = 999/);
+  });
+
+  it("accepts only a Login with Google sign-in, finds every .env the CLI would load, and maps its output", () => {
+    const j = (o: object) => q(JSON.stringify(o));
+    const st = (calls = 0) => ({
+      models: {
+        "gemini-2.5-flash": { api: { totalRequests: 1 }, tokens: { prompt: 9, candidates: 3, cached: 2 } },
+      },
+      tools: { totalCalls: calls, byName: calls ? { run_shell_command: {} } : {} },
+    });
+    const out = ps(`
+      $g = { param($o, $e = '', $c = 0, $to = $false) $r = Read-GeminiOutput -StdOut $o -StdErr $e -ExitCode $c -TimedOut $to; "$($r.Status)|$(@($r.Warnings) -join ',')|$($r.Text)|$($r.Model)|$($r.Usage.inputTokens)/$($r.Usage.outputTokens)" }
+      @{ oauth = Test-GeminiAuth '{"access_token":"a","refresh_token":"r"}'
+         adc = Test-GeminiAuth '{"type":"service_account","private_key":"k"}'
+         userAdc = Test-GeminiAuth '{"type":"authorized_user","refresh_token":"r"}'
+         noRefresh = Test-GeminiAuth '{"access_token":"a"}'
+         none = Test-GeminiAuth ''
+         envs = @(Get-GeminiEnvFileCandidates 'D:\\svc\\work\\r1\\gemini')
+         ok = & $g ${j({ response: '{"oneLine":"x"}', stats: st() })}
+         fence = & $g ${j({ response: '```json\n{"oneLine":"x"}\n```', stats: st() })}
+         prefixed = & $g ("Opening something\`n" +${j({ response: '{"a":1}', stats: st() })})
+         tool = & $g ${j({ response: "{}", stats: st(1) })}
+         policy = & $g ${j({ response: "{}", stats: st() })} '[ADMIN] Policy file error in gemini-policy.toml:'
+         nologin = & $g ${j({ error: { type: "Error", message: "Please set an Auth method", code: 41 } })} '' 41
+         cancelled = & $g 'Opening authentication page in your browser. Do you want to continue? [Y/n]: n' 'Authentication cancelled by user.' 130
+         stuck = & $g 'Opening authentication page in your browser.' '' $null $true
+         limit = & $g ${j({ error: { message: "Quota exceeded RESOURCE_EXHAUSTED", code: 1 } })} '' 1
+         failed = & $g ${j({ error: { message: "boom", code: 1 } })} '' 1
+         turns = & $g ${j({ error: { message: "max turns", code: 53 } })} '' 53
+         empty = & $g ${j({ response: "", stats: st() })}
+         slow = & $g '' '' $null $true } | ConvertTo-Json -Depth 4`) as Record<string, unknown>;
+    expect(out).toEqual({
+      oauth: "ok",
+      adc: "not_oauth",
+      userAdc: "ok",
+      noRefresh: "not_logged_in",
+      none: "not_logged_in",
+      envs: [
+        "D:\\svc\\work\\r1\\gemini\\.env",
+        "D:\\svc\\work\\r1\\gemini\\.gemini\\.env",
+        "D:\\svc\\work\\r1\\.env",
+        "D:\\svc\\work\\r1\\.gemini\\.env",
+        "D:\\svc\\work\\.env",
+        "D:\\svc\\work\\.gemini\\.env",
+        "D:\\svc\\.env",
+        "D:\\svc\\.gemini\\.env",
+        "D:\\.env",
+        "D:\\.gemini\\.env",
+      ],
+      ok: 'ok||{"oneLine":"x"}|gemini-2.5-flash|9/3',
+      fence: 'ok||{"oneLine":"x"}|gemini-2.5-flash|9/3',
+      prefixed: 'ok||{"a":1}|gemini-2.5-flash|9/3',
+      tool: "runner_misconfigured|gemini_tool:run_shell_command|||0/0",
+      policy: "runner_misconfigured|gemini_policy|||0/0",
+      nologin: "provider_unavailable|gemini_not_logged_in|||0/0",
+      cancelled: "provider_unavailable|gemini_not_logged_in|||0/0",
+      stuck: "provider_unavailable|gemini_not_logged_in|||0/0",
+      limit: "provider_unavailable|gemini_limit|||0/0",
+      failed: "runner_failed||||0/0",
+      turns: "runner_failed|gemini_turn_limit|||0/0",
+      empty: "invalid_output|||gemini-2.5-flash|9/3",
+      slow: "timeout||||0/0",
+    });
+  });
+
+  it("never lets a private type reach gemini, even when the policy file lists it", () => {
+    const root = tempDir("ai-priv-gem-");
+    writePolicy(root, { codex: true, ollama: true, gemini: true });
+    const out = ps(`
+      $t = [pscustomobject]@{ sensitivity = 'private' }
+      $c = @(@('gemini:gemini-2.5-flash', 'codex:gpt-6-luna', 'claude-haiku-5-5') | ForEach-Object { ConvertTo-ModelSpec $_ })
+      $r = Select-PrivateCandidates -Candidates $c -Type $t -PolicyDir ${q(path.join(root, "policy"))} -CheckAcl $false
+      $pub = Select-PrivateCandidates -Candidates $c -Type ([pscustomobject]@{ sensitivity = 'public' }) -PolicyDir ${q(path.join(root, "policy"))} -CheckAcl $false
+      @{ priv = (@($r.Allowed | ForEach-Object { $_.Provider }) -join ',') + '|' + (@($r.Warnings) -join ',')
+         pub = (@($pub.Allowed | ForEach-Object { $_.Provider }) -join ',') } | ConvertTo-Json`);
+    expect(out).toEqual({ priv: "codex,claude|gemini_private_not_allowed", pub: "gemini,codex,claude" });
+  });
+});
+
+describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 gemini", { timeout: 120_000 }, () => {
+  it("runs a gemini type: per-run home with only settings and the sign-in copy, empty dir, no keys, nothing left behind", () => {
+    const home = geminiHome();
+    const r = runnerRoot({ providers: { gemini: { enabled: true, home } } });
+    writeType(r.types, "hub.gemini", hubType({ normal: "gemini:gemini-2.5-pro" }));
+    hubJob(r.root, "r_gemini000001", "hub.gemini");
+    const record = path.join(r.root, "record.json");
+    runLane(r, { FAKE_GEMINI_RECORD: record });
+    expect(hubResult(r.root, "r_gemini000001")).toMatchObject({
+      outcome: "ok",
+      started: true,
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      turns: 1,
+      usage: { inputTokens: 150, outputTokens: 25, costUsdNotional: 0 },
+      output: { oneLine: "gemini oneLine" },
+      warnings: [],
+    });
+    const seen = JSON.parse(readFileSync(record, "utf8")) as {
+      args: string[];
+      stdin: string;
+      system: string;
+      cwd: string;
+      cwdEntries: string[];
+      home: string;
+      homeEntries: string[];
+      env: string[];
+      telemetry: string;
+    };
+    expect(seen.args).toContain("gemini-2.5-pro");
+    expect(path.basename(seen.cwd)).toBe("gemini");
+    expect(seen.cwdEntries).toEqual([]);
+    expect(seen.home).not.toBe(home);
+    expect(path.basename(seen.home)).toBe("gemini-home");
+    expect(seen.homeEntries).toEqual(["oauth_creds.json", "settings.json"]);
+    expect(seen.env).toEqual([]);
+    expect(seen.telemetry).toBe("false");
+    expect(seen.system.startsWith(PROMPT)).toBe(true);
+    expect(seen.system).toContain('"required":["oneLine"]');
+    expect(seen.stdin.replace(/^\W+/, "")).toMatch(/^Type: hub\.gemini\n/);
+    expect(usageLines(r.root)[0]).toMatchObject({ provider: "gemini", inputTokens: 150 });
+    expect(daily(r.root)).toMatchObject({ providers: { gemini: 1 } });
+    expect(existsSync(path.join(r.root, "work", "r_gemini000001"))).toBe(false);
+    // Ve's sign-in home is only read.
+    expect(readdirSync(path.join(home, ".gemini"))).toEqual(["oauth_creds.json"]);
+  });
+
+  it("refuses a gemini run that called a tool or lost its policy, and service-account credentials", () => {
+    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
+    writeType(r.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
+    hubJob(r.root, "r_gemtool00001", "hub.gemini");
+    runLane(r, { FAKE_GEMINI_MODE: "tool" });
+    expect(hubResult(r.root, "r_gemtool00001")).toMatchObject({
+      outcome: "runner_misconfigured",
+      output: null,
+      warnings: ["gemini_tool:run_shell_command"],
+    });
+    hubJob(r.root, "r_gempolicy001", "hub.gemini");
+    runLane(r, { FAKE_GEMINI_MODE: "policyerr" });
+    expect(hubResult(r.root, "r_gempolicy001")).toMatchObject({
+      outcome: "runner_misconfigured",
+      warnings: ["gemini_policy"],
+    });
+
+    const s = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome("service") } } });
+    writeType(s.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
+    hubJob(s.root, "r_gemsvc000001", "hub.gemini");
+    runLane(s);
+    expect(hubResult(s.root, "r_gemsvc000001")).toMatchObject({
+      outcome: "runner_misconfigured",
+      provider: "gemini",
+      warnings: ["gemini_not_oauth"],
+    });
+
+    // A .env where the CLI would look (here the runner root, a parent of the work dir) refuses the run.
+    const e = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
+    writeFileSync(path.join(e.root, ".env"), "GEMINI_API_KEY=fake\n");
+    writeType(e.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
+    hubJob(e.root, "r_gemenv000001", "hub.gemini");
+    runLane(e);
+    expect(hubResult(e.root, "r_gemenv000001")).toMatchObject({
+      outcome: "runner_misconfigured",
+      warnings: ["gemini_env_file"],
+    });
+  });
+
+  it("falls back when gemini is not signed in, out of quota or off", () => {
+    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome("none") } } });
+    writeType(r.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
+    hubJob(r.root, "r_gemnone00001", "hub.gemini");
+    runLane(r);
+    expect(hubResult(r.root, "r_gemnone00001")).toMatchObject({
+      outcome: "ok",
+      provider: "claude",
+      warnings: ["gemini_not_logged_in", "fallback:gemini>claude"],
+    });
+
+    const q2 = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
+    writeType(q2.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
+    hubJob(q2.root, "r_gemquota0001", "hub.gemini");
+    runLane(q2, { FAKE_GEMINI_MODE: "limit" });
+    expect(hubResult(q2.root, "r_gemquota0001")).toMatchObject({
+      outcome: "ok",
+      provider: "claude",
+      warnings: ["gemini_limit", "fallback:gemini>claude"],
+    });
+    expect(daily(q2.root)).toMatchObject({ providers: { gemini: 1, claude: 1 } });
+
+    const off = runnerRoot();
+    writeType(off.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
+    hubJob(off.root, "r_gemoff000001", "hub.gemini");
+    runLane(off);
+    expect(hubResult(off.root, "r_gemoff000001")).toMatchObject({
+      outcome: "provider_off",
+      started: false,
+      warnings: ["gemini_disabled"],
+    });
+  });
+
+  it("never starts gemini for a private type, whatever the policy says; falls to the next allowed candidate", () => {
+    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
+    writePolicy(r.root, { codex: true, ollama: true, gemini: true });
+    writeType(r.types, "hub.secret", privateType({ normal: "gemini:@default" }));
+    writeType(r.types, "hub.secretmix", privateType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
+    hubJob(r.root, "r_gempriv00001", "hub.secret");
+    hubJob(r.root, "r_gempriv00002", "hub.secretmix");
+    const record = path.join(r.root, "record.json");
+    runLane(r, { FAKE_GEMINI_RECORD: record });
+    expect(hubResult(r.root, "r_gempriv00001")).toMatchObject({
+      outcome: "provider_not_allowed",
+      started: false,
+      provider: null,
+      warnings: ["gemini_private_not_allowed"],
+    });
+    expect(hubResult(r.root, "r_gempriv00002")).toMatchObject({
+      outcome: "ok",
+      provider: "claude",
+      warnings: ["gemini_private_not_allowed"],
+    });
+    expect(existsSync(record)).toBe(false);
+  });
+
+  it("ships runner.pinggemini, runner.privategemini and gemini.task (commons and hub callers)", () => {
+    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
+    writePolicy(r.root, { codex: false, ollama: false });
+    mkdirSync(path.join(r.root, "queue", "selftest"), { recursive: true });
+    mkdirSync(path.join(r.root, "queue", "hub"), { recursive: true });
+    for (const [runId, type] of [
+      ["r_stgemini0001", "runner.pinggemini"],
+      ["r_stprivgem001", "runner.privategemini"],
+    ] as const)
+      writeFileSync(
+        path.join(r.root, "queue", "selftest", `${runId}.json`),
+        JSON.stringify({ version: 2, runId, type, idempotencyKey: runId, input: { word: "ping" } }),
+      );
+    const task = (runId: string) =>
+      JSON.stringify({
+        version: 2,
+        runId,
+        type: "gemini.task",
+        input: { prompt: "Summarise the context in one line.", context: "A note." },
+      });
+    writeFileSync(path.join(r.root, "queue", "r_gemtaskcom01.json"), task("r_gemtaskcom01"));
+    writeFileSync(path.join(r.root, "queue", "hub", "r_gemtaskhub01.json"), task("r_gemtaskhub01"));
+    runLane(r);
+    const res = (dir: string, id: string) =>
+      JSON.parse(readFileSync(path.join(r.root, "out", dir, `${id}.json`), "utf8")) as Record<
+        string,
+        unknown
+      >;
+    expect(res("selftest", "r_stgemini0001")).toMatchObject({
+      outcome: "ok",
+      provider: "gemini",
+      output: { reply: "gemini reply" },
+    });
+    expect(res("selftest", "r_stprivgem001")).toMatchObject({
+      outcome: "provider_not_allowed",
+      started: false,
+      warnings: ["gemini_private_not_allowed"],
+    });
+    // commons' v2 files live in queue\ itself; results land in out\ with the v2 shape.
+    for (const [dir, id, caller] of [
+      ["", "r_gemtaskcom01", "commons"],
+      ["hub", "r_gemtaskhub01", "hub"],
+    ] as const)
+      expect(res(dir, id)).toMatchObject({
+        version: 2,
+        type: "gemini.task",
+        caller,
+        lane: "background",
+        outcome: "ok",
+        provider: "gemini",
+        output: { text: "gemini text" },
+      });
+  });
+});
