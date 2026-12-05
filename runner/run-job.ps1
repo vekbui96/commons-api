@@ -338,7 +338,13 @@ try {
         $qDir = $(if ($cdir) { Join-Path $Dirs.queue $cdir } else { $Dirs.queue })
         $oDir = $(if ($cdir) { Join-Path $Dirs.out $cdir } else { $Dirs.out })
         $runId = [IO.Path]::GetFileNameWithoutExtension($File.Name)
-        if ($runId -notmatch $script:RunIdPattern) { Remove-Item -LiteralPath $File.FullName -Force -ErrorAction SilentlyContinue; return }
+        if ($runId -notmatch $script:RunIdPattern) {
+            # Not a run id (r_ + 12 of a-z0-9): nobody waits on a result for it, so drop it, but say so.
+            $shown = ($File.Name -replace '[^A-Za-z0-9_.-]', '?')
+            if ($shown.Length -gt 40) { $shown = $shown.Substring(0, 40) + '...' }
+            Write-Log "run file $shown dropped: name is not a run id (r_ + 12 of a-z0-9)"
+            Remove-Item -LiteralPath $File.FullName -Force -ErrorAction SilentlyContinue; return
+        }
         $queuedMs = [int][Math]::Max(0, ((Get-Date) - $File.LastWriteTime).TotalMilliseconds)
         $work = Join-Path $Dirs.work $runId
         try {
