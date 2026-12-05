@@ -881,6 +881,10 @@ API then hands the batch to the Commons loop through a spool folder on server-pc
 build only**: the public build never shows or calls any of this. Plan:
 `D:\projects\plans\2026-12-04-live-feedback\README.md`.
 
+The same API also carries **app proposals** ("+ Propose a private/public app"): a batch with
+`kind: "app-proposal"`, a `proposal` form, and optional sketches as items (see "App proposals"
+below). A batch without `kind` is live feedback, so older clients and rows are unchanged.
+
 All under `/api/apps/feedback/`. Same rules as `resume-tailor`: every answer has
 `Cache-Control: no-store`; identity, Origin and CSRF errors come first; writes need
 `X-Commons-Token`; **a present `Origin` must be the private origin** (loopback outside
@@ -892,8 +896,9 @@ every route. Success bodies are `{ "ok": true, ... }`; errors `{ "ok": false, "e
 | Method + path                                  | Body                                 | Success                                           |
 | ---------------------------------------------- | ------------------------------------ | ------------------------------------------------- |
 | `GET /batches[?status=draft\|submitted]`       |                                      | `200 { batches: [summary], limits }` (100 newest) |
-| `POST /batches`                                | `{}`                                 | `201 { batch }` (a new draft)                     |
+| `POST /batches`                                | `{}` or `{ kind, proposal? }`        | `201 { batch }` (a new draft)                     |
 | `GET /batches/:id`                             |                                      | `200 { batch }`                                   |
+| `PATCH /batches/:id`                           | `{ proposal }` (app-proposal only)   | `200 { batch }` (draft only; replaces `proposal`) |
 | `DELETE /batches/:id`                          |                                      | `200 {}` (draft only; items and images gone)      |
 | `POST /batches/:id/items`                      | `{ note, area, route, viewport }`    | `201 { item }` (draft only)                       |
 | `PATCH /batches/:id/items/:itemId`             | any of `note, area, route, viewport` | `200 { item }` (draft only)                       |
@@ -910,7 +915,9 @@ every route. Success bodies are `{ "ok": true, ... }`; errors `{ "ok": false, "e
 // batch (GET /batches/:id, POST /batches, submit)
 {
   "id": "fbb_0123456789abcdef",          // fbb_ + 16 hex
+  "kind": "feedback",                     // feedback | app-proposal (fixed at create)
   "status": "draft",                      // draft | submitted
+  "proposal": null,                       // app-proposal: the proposal so far (below); feedback: null
   "createdAt": "…", "updatedAt": "…", "submittedAt": null,
   "items": [item],                        // by position
   "inbox": null                           // inboxStatus once submitted
@@ -938,12 +945,38 @@ every route. Success bodies are `{ "ok": true, ... }`; errors `{ "ok": false, "e
   "ok": true,
   "spoolReady": true,                     // false: submit answers 503 spool_not_ready
   "counts": { "draft": 0, "submitted": 1, "picked-up": 0, "planned": 0, "done": 0, "rejected": 0 },
-  "batches": [{ "id", "submittedAt", "itemCount", "inbox": inboxStatus }]   // 50 newest submitted; counts cover these
+  "batches": [{ "id", "kind", "submittedAt", "itemCount", "proposal"?, "inbox": inboxStatus }]
+  // 50 newest submitted; counts cover these. "proposal" only for app-proposal: { "name", "visibility" }
 }
 ```
 
 `limits` (in `GET /batches`): `{ items: 30, drafts: 20, note: 4000, areaPart: 120, route: 500,
 screenshotBytes: 4194304, screenshotSide: 8192 }`.
+
+**App proposals.** `POST /batches { "kind": "app-proposal", "proposal"?: {…} }` makes a
+proposal draft; `PATCH /batches/:id { "proposal": {…} }` replaces its whole `proposal`
+(`409 not_a_proposal` on a feedback batch). `proposal` on a feedback batch is `400`.
+
+```jsonc
+// proposal
+{
+  "visibility": "private", // private | public (from the tab)          required
+  "name": "…", // 1-60 chars, one line                     required
+  "summary": "…", // what it does, 1-1000 chars               required
+  "audience": "me", // me | recruiters | anyone                 required
+  "mustHaves": ["…"], // optional: at most 10, each 1-200 chars, one line
+}
+```
+
+- Drafts may be half-filled: a field that is present is validated (`400`, `field`
+  `proposal.<name>`), missing fields and empty strings are simply missing, empty must-haves
+  are dropped. Text is cleaned like `note` (control chars dropped, trimmed).
+- **Items are optional sketches** (screenshot plus note): `note` may be `""` or left out (stored
+  as `""`), `area` may be `null` or left out (stored and returned as **`area: null`**; a sent
+  area must still be valid); `route` and `viewport` stay required. Screenshots work as below.
+- **Submit** needs a complete proposal (every required field) and may have zero items; a
+  missing field answers `409 proposal_incomplete` with `field` (`proposal.visibility`, …).
+  Feedback batches still need at least one item (`409 batch_empty`).
 
 **Screenshots** are sent as the raw PNG body (not JSON, not base64), at most **4 MB**, width and
 height 1-8192. The API checks the PNG signature, header and end chunk. Show one with
@@ -953,20 +986,22 @@ height 1-8192. The API checks the PNG signature, header and end chunk. Show one 
 fails, the batch stays a draft and can be submitted again. After submit, every write to the
 batch answers `409 batch_submitted`.
 
-| Status | `error`                                                                 | When                                                                                               |
-| ------ | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `400`  | `invalid_body`                                                          | not an object, unknown keys, empty `PATCH`, `POST /batches` body not `{}`                          |
-| `400`  | `invalid_field` / `required` / `too_long`                               | a field is wrong (`field`: `note`, `area`, `area.app`, `area.part`, `route`, `viewport`, `status`) |
-| `400`  | `not_png` / `bad_dimensions`                                            | the screenshot is not a PNG, or too large in pixels                                                |
-| `404`  | `not_found`                                                             | unknown batch, item or screenshot                                                                  |
-| `409`  | `batch_submitted`                                                       | a write to a submitted batch                                                                       |
-| `409`  | `batch_empty`                                                           | submit with no items                                                                               |
-| `409`  | `too_many_items` / `too_many_drafts`                                    | over 30 items in a batch / 20 open drafts (`max`)                                                  |
-| `409`  | `spool_conflict`                                                        | the spool already holds a different folder with this id                                            |
-| `413`  | `input_too_large` (no `ok`)                                             | screenshot over 4 MB, JSON over 1 MB (core error)                                                  |
-| `415`  | `png_required`                                                          | screenshot `PUT` without `Content-Type: image/png`                                                 |
-| `503`  | `spool_not_ready`                                                       | the spool folder is not set up on server-pc; still a draft                                         |
-| `500`  | `spool_write_failed` / `screenshot_missing` / `screenshot_write_failed` | disk error; nothing changed                                                                        |
+| Status | `error`                                                                 | When                                                                                                                                      |
+| ------ | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | `invalid_body`                                                          | not an object, unknown keys, empty `PATCH`, `POST /batches` keys other than `kind`, `proposal`                                            |
+| `400`  | `invalid_field` / `required` / `too_long` / `too_many`                  | a field is wrong (`field`: `note`, `area`, `area.app`, `area.part`, `route`, `viewport`, `status`, `kind`, `proposal`, `proposal.<name>`) |
+| `400`  | `not_png` / `bad_dimensions`                                            | the screenshot is not a PNG, or too large in pixels                                                                                       |
+| `404`  | `not_found`                                                             | unknown batch, item or screenshot                                                                                                         |
+| `409`  | `batch_submitted`                                                       | a write to a submitted batch                                                                                                              |
+| `409`  | `batch_empty`                                                           | submit of a feedback batch with no items                                                                                                  |
+| `409`  | `proposal_incomplete`                                                   | submit of an app proposal missing a required field (`field`)                                                                              |
+| `409`  | `not_a_proposal`                                                        | `PATCH /batches/:id` on a feedback batch                                                                                                  |
+| `409`  | `too_many_items` / `too_many_drafts`                                    | over 30 items in a batch / 20 open drafts (`max`)                                                                                         |
+| `409`  | `spool_conflict`                                                        | the spool already holds a different folder with this id                                                                                   |
+| `413`  | `input_too_large` (no `ok`)                                             | screenshot over 4 MB, JSON over 1 MB (core error)                                                                                         |
+| `415`  | `png_required`                                                          | screenshot `PUT` without `Content-Type: image/png`                                                                                        |
+| `503`  | `spool_not_ready`                                                       | the spool folder is not set up on server-pc; still a draft                                                                                |
+| `500`  | `spool_write_failed` / `screenshot_missing` / `screenshot_write_failed` | disk error; nothing changed                                                                                                               |
 
 **Spool (server-pc only; what the Commons loop reads).** Root `COMMONS_FEEDBACK_SPOOL_DIR`,
 default `D:\services\commons-feedback`, created by the deploy (`scripts/feedback-spool.ps1`):
@@ -981,17 +1016,19 @@ no `NT SERVICE\commons-public`).
   ```jsonc
   {
     "schema": 1,
-    "kind": "commons-feedback-batch",
+    "kind": "commons-feedback-batch",     // the file type, unchanged: readers keep checking it
+    "batchKind": "feedback",              // feedback | app-proposal; absent (older files) = feedback
     "batchId": "fbb_…",
     "createdAt": "…",
     "submittedAt": "…",
+    "proposal": { "visibility", "name", "summary", "audience", "mustHaves": [] }, // app-proposal only (complete)
     "itemCount": 2,
     "items": [
       {
         "id": "fbi_…",
         "position": 1,
         "note": "…",
-        "area": { "app": "server-map", "part": null },
+        "area": { "app": "server-map", "part": null },  // null for an app-proposal sketch
         "route": "#/apps/server-map",
         "viewport": "mobile",
         "screenshot": { "file": "fbi_….png", "bytes": 12345, "width": 390, "height": 844, "sha256": "…" }, // or null
@@ -1002,6 +1039,9 @@ no `NT SERVICE\commons-public`).
   }
   ```
 
+- Schema stays `1`: `batchKind` and `proposal` are additive. The batch's kind is `batchKind`,
+  not `kind`, because `kind` was already the file-type tag that the loop and the Ops view check.
+  An app-proposal batch may have `itemCount: 0`.
 - **The loop reports back with a status file**, `status\<batchId>.json` (written as Ve; write a
   temp file in `status\` and rename it over the old one):
 
@@ -1021,7 +1061,7 @@ no `NT SERVICE\commons-public`).
   `submitted`). The loop may move a handled batch folder to `processed\<batchId>\`; the inbox
   keeps tracking it (`spool: "processed"`).
 
-**Privacy:** notes, areas, routes and screenshots stay on server-pc: commons.db and
+**Privacy:** notes, areas, routes, screenshots and proposal text stay on server-pc: commons.db and
 `D:\services\commons-api\data\feedback\` (private ACL), and the spool. They never go to GitHub,
 logs or the public gateway (`commons-public` serves none of this). Logs and the audit table
 (`feedback_events`) hold ids, actions, counts and sizes only, with the request id.

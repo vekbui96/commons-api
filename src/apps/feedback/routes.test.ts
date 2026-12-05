@@ -16,6 +16,7 @@ import type { Server } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import type { AppKv } from "../../core";
 import { createFeedbackRouter, PRIVATE_ORIGIN } from "./routes";
+import { APP_MIGRATIONS } from "./store";
 
 /** A 1x1 transparent PNG. */
 export const TINY_PNG = Buffer.from(
@@ -46,7 +47,7 @@ function memoryKv(): AppKv {
   };
 }
 
-async function setup({ spoolReady = true } = {}) {
+async function setup({ spoolReady = true, db = new DatabaseSync(":memory:"), kv = memoryKv() } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "feedback-routes-"));
   dirs.push(root);
   const spool = path.join(root, "spool");
@@ -58,8 +59,8 @@ async function setup({ spoolReady = true } = {}) {
   };
   const logs: string[] = [];
   const { router } = createFeedbackRouter({
-    db: new DatabaseSync(":memory:"),
-    kv: memoryKv(),
+    db,
+    kv,
     env: (n) => env[n],
     log: (m) => logs.push(m),
   });
@@ -193,7 +194,14 @@ describe("feedback routes", () => {
     expect(readdirSync(dir).sort()).toEqual(["batch.json", `${a}.png`]);
     expect(readdirSync(path.join(spool, "outbox")).filter((n) => n.startsWith(".tmp"))).toEqual([]);
     const file = JSON.parse(readFileSync(path.join(dir, "batch.json"), "utf8"));
-    expect(file).toMatchObject({ schema: 1, kind: "commons-feedback-batch", batchId: id, itemCount: 2 });
+    expect(file).toMatchObject({
+      schema: 1,
+      kind: "commons-feedback-batch",
+      batchKind: "feedback",
+      batchId: id,
+      itemCount: 2,
+    });
+    expect(file).not.toHaveProperty("proposal");
     expect(file.items[0]).toMatchObject({
       id: a,
       position: 1,
@@ -221,7 +229,7 @@ describe("feedback routes", () => {
     // Logs carry ids and sizes, never the text.
     expect(logs.join("\n")).not.toContain("Sample note");
     expect(logs.join("\n")).not.toContain("sample-app");
-    expect(logs.some((l) => l.startsWith(`batch.submit batch=${id} items=2`))).toBe(true);
+    expect(logs.some((l) => l.startsWith(`batch.submit batch=${id} kind=feedback items=2`))).toBe(true);
   });
 
   it("keeps the batch a draft when the spool is not set up", async () => {
@@ -278,5 +286,186 @@ describe("feedback routes", () => {
       }),
     );
     expect((await json(await call("GET", "/inbox"))).batches[0].inbox.state).toBe("submitted");
+  });
+});
+
+const PROPOSAL = {
+  visibility: "private",
+  name: "Sample app",
+  summary: "Sample summary line.",
+  audience: "me",
+  mustHaves: ["Sample must A", "Sample must B"],
+};
+
+describe("app proposals", () => {
+  it("defaults to feedback, rejects bad kinds and a proposal on a feedback batch", async () => {
+    const { call, json } = await setup();
+    const fb = (await json(await call("POST", "/batches", {}))).batch;
+    expect(fb).toMatchObject({ kind: "feedback", proposal: null });
+    expect((await json(await call("POST", "/batches", { kind: "feedback" }))).batch.kind).toBe("feedback");
+    const bad = await call("POST", "/batches", { kind: "other" });
+    expect(await json(bad)).toEqual({ ok: false, error: "invalid_field", field: "kind" });
+    expect((await call("POST", "/batches", { proposal: PROPOSAL })).status).toBe(400);
+    expect((await call("POST", "/batches", { kind: "app-proposal", extra: 1 })).status).toBe(400);
+    // PATCH /batches/:id is for proposals only.
+    const p = await call("PATCH", `/batches/${fb.id}`, { proposal: PROPOSAL });
+    expect(await json(p)).toEqual({ ok: false, error: "not_a_proposal" });
+  });
+
+  it("validates proposal fields and saves half-filled drafts", async () => {
+    const { call, json } = await setup();
+    const created = await call("POST", "/batches", {
+      kind: "app-proposal",
+      proposal: { name: "  Sample  app " },
+    });
+    expect(created.status).toBe(201);
+    const batch = (await json(created)).batch;
+    expect(batch).toMatchObject({ kind: "app-proposal", proposal: { name: "Sample app" }, items: [] });
+
+    const cases: [unknown, string, string][] = [
+      [{ visibility: "secret" }, "invalid_field", "proposal.visibility"],
+      [{ audience: "everyone" }, "invalid_field", "proposal.audience"],
+      [{ name: "x".repeat(61) }, "too_long", "proposal.name"],
+      [{ summary: "x".repeat(1001) }, "too_long", "proposal.summary"],
+      [{ mustHaves: "one" }, "invalid_field", "proposal.mustHaves"],
+      [{ mustHaves: ["x".repeat(201)] }, "too_long", "proposal.mustHaves"],
+      [{ mustHaves: Array.from({ length: 11 }, (_, i) => `m${i}`) }, "too_many", "proposal.mustHaves"],
+      [{ extra: 1 }, "invalid_field", "proposal"],
+    ];
+    for (const [proposal, error, field] of cases) {
+      const r = await call("PATCH", `/batches/${batch.id}`, { proposal });
+      expect(r.status).toBe(400);
+      expect(await json(r)).toEqual({ ok: false, error, field });
+    }
+    expect((await call("PATCH", `/batches/${batch.id}`, { proposal: PROPOSAL, x: 1 })).status).toBe(400);
+
+    // PATCH replaces the whole proposal; empty must-haves are dropped; 1000 chars is fine.
+    const ok = await call("PATCH", `/batches/${batch.id}`, {
+      proposal: { ...PROPOSAL, summary: "y".repeat(1000), mustHaves: ["Sample must A", "  "] },
+    });
+    expect(ok.status).toBe(200);
+    expect((await json(ok)).batch.proposal).toEqual({
+      ...PROPOSAL,
+      summary: "y".repeat(1000),
+      mustHaves: ["Sample must A"],
+    });
+  });
+
+  it("submit needs a complete proposal, not items, and spools kind + proposal", async () => {
+    const { call, json, spool, logs } = await setup();
+    const id = (await json(await call("POST", "/batches", { kind: "app-proposal" }))).batch.id as string;
+    const empty = await call("POST", `/batches/${id}/submit`);
+    expect(empty.status).toBe(409);
+    expect(await json(empty)).toEqual({
+      ok: false,
+      error: "proposal_incomplete",
+      field: "proposal.visibility",
+    });
+    await call("PATCH", `/batches/${id}`, { proposal: { ...PROPOSAL, audience: undefined } });
+    expect(await json(await call("POST", `/batches/${id}/submit`))).toMatchObject({
+      error: "proposal_incomplete",
+      field: "proposal.audience",
+    });
+
+    // A proposal with no must-haves and no sketches is complete.
+    const { mustHaves: _m, ...noMust } = PROPOSAL;
+    await call("PATCH", `/batches/${id}`, { proposal: noMust });
+    const sub = await call("POST", `/batches/${id}/submit`);
+    expect(sub.status).toBe(200);
+    expect((await json(sub)).batch).toMatchObject({ kind: "app-proposal", status: "submitted" });
+    const file = JSON.parse(readFileSync(path.join(spool, "outbox", id, "batch.json"), "utf8"));
+    expect(file).toMatchObject({
+      schema: 1,
+      kind: "commons-feedback-batch",
+      batchKind: "app-proposal",
+      itemCount: 0,
+      items: [],
+      proposal: { ...noMust, mustHaves: [] },
+    });
+    expect((await call("PATCH", `/batches/${id}`, { proposal: PROPOSAL })).status).toBe(409);
+    expect(logs.join("\n")).not.toContain("Sample");
+  });
+
+  it("takes sketches without area or note, and spools them with area null", async () => {
+    const { call, json, spool } = await setup();
+    const id = (await json(await call("POST", "/batches", { kind: "app-proposal", proposal: PROPOSAL })))
+      .batch.id as string;
+    const sketch = await call("POST", `/batches/${id}/items`, { route: "#/", viewport: "mobile" });
+    expect(sketch.status).toBe(201);
+    const item = (await json(sketch)).item;
+    expect(item).toMatchObject({ area: null, note: "", viewport: "mobile" });
+    await call("PUT", `/batches/${id}/items/${item.id}/screenshot`, TINY_PNG, { type: "image/png" });
+    const withNote = await json(
+      await call("PATCH", `/batches/${id}/items/${item.id}`, { note: "Sample sketch note", area: null }),
+    );
+    expect(withNote.item).toMatchObject({ note: "Sample sketch note", area: null });
+    // Route and viewport stay required; an area, if sent, must be valid.
+    expect((await call("POST", `/batches/${id}/items`, { viewport: "mobile" })).status).toBe(400);
+    expect(
+      (await call("POST", `/batches/${id}/items`, { route: "#/", viewport: "mobile", area: {} })).status,
+    ).toBe(400);
+
+    expect((await call("POST", `/batches/${id}/submit`)).status).toBe(200);
+    const dir = path.join(spool, "outbox", id);
+    expect(readdirSync(dir).sort()).toEqual(["batch.json", `${item.id}.png`]);
+    const file = JSON.parse(readFileSync(path.join(dir, "batch.json"), "utf8"));
+    expect(file.items[0]).toMatchObject({ id: item.id, area: null, screenshot: { file: `${item.id}.png` } });
+  });
+
+  it("feedback items still need a note and an area", async () => {
+    const { call, json } = await setup();
+    const id = (await json(await call("POST", "/batches", {}))).batch.id as string;
+    expect(await json(await call("POST", `/batches/${id}/items`, { ...ITEM, area: null }))).toMatchObject({
+      field: "area",
+    });
+    expect(await json(await call("POST", `/batches/${id}/items`, { ...ITEM, note: "" }))).toMatchObject({
+      error: "required",
+    });
+  });
+
+  it("inbox shows kind, and only name + visibility of a proposal", async () => {
+    const { call, json } = await setup();
+    const fb = (await json(await call("POST", "/batches", {}))).batch.id as string;
+    await call("POST", `/batches/${fb}/items`, ITEM);
+    await call("POST", `/batches/${fb}/submit`);
+    const ap = (await json(await call("POST", "/batches", { kind: "app-proposal", proposal: PROPOSAL })))
+      .batch.id as string;
+    await call("POST", `/batches/${ap}/submit`);
+    const inbox = await json(await call("GET", "/inbox"));
+    const byId = Object.fromEntries((inbox.batches as { id: string }[]).map((b) => [b.id, b]));
+    expect(byId[fb]).toMatchObject({ kind: "feedback" });
+    expect(byId[fb]).not.toHaveProperty("proposal");
+    expect(byId[ap]).toEqual({
+      id: ap,
+      kind: "app-proposal",
+      submittedAt: expect.any(String),
+      itemCount: 0,
+      proposal: { name: "Sample app", visibility: "private" },
+      inbox: expect.objectContaining({ state: "submitted" }),
+    });
+    expect(inbox.counts.submitted).toBe(2);
+  });
+
+  it("migrates a schema-1 database: existing batches become feedback", async () => {
+    const db = new DatabaseSync(":memory:");
+    const kv = memoryKv();
+    db.exec(APP_MIGRATIONS[0]!);
+    kv.set("schemaVersion", 1);
+    const t = "2026-01-01T00:00:00.000Z";
+    db.prepare(
+      "INSERT INTO feedback_batches (id, status, created_at, updated_at) VALUES (?, 'draft', ?, ?)",
+    ).run("fbb_00000000000000aa", t, t);
+    db.prepare(
+      `INSERT INTO feedback_items (id, batch_id, position, note, area_app, area_part, route, viewport, created_at, updated_at)
+       VALUES ('fbi_00000000000000aa', 'fbb_00000000000000aa', 1, 'Sample note', 'sample-app', NULL, '#/', 'desktop', ?, ?)`,
+    ).run(t, t);
+    const { call, json } = await setup({ db, kv });
+    expect(kv.get("schemaVersion")).toBe(APP_MIGRATIONS.length);
+    const batch = (await json(await call("GET", "/batches/fbb_00000000000000aa"))).batch;
+    expect(batch).toMatchObject({ kind: "feedback", proposal: null, status: "draft" });
+    expect(batch.items[0]).toMatchObject({ area: { app: "sample-app", part: null } });
+    expect(() =>
+      db.prepare("UPDATE feedback_batches SET kind = 'other' WHERE id = 'fbb_00000000000000aa'").run(),
+    ).toThrow();
   });
 });

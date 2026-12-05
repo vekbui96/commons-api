@@ -5,7 +5,16 @@
  */
 import type { DatabaseSync } from "node:sqlite";
 import type { AppKv } from "../../core";
-import type { Area, BatchStatus, ItemFields, ScreenshotMeta, Viewport } from "./model";
+import {
+  parseProposalDraft,
+  type Area,
+  type BatchKind,
+  type BatchStatus,
+  type ItemFields,
+  type ProposalDraft,
+  type ScreenshotMeta,
+  type Viewport,
+} from "./model";
 
 export const APP_MIGRATIONS: readonly string[] = [
   // 1: batches, items (note and screenshot metadata), events (audit: ids and actions only).
@@ -42,6 +51,11 @@ export const APP_MIGRATIONS: readonly string[] = [
      request_id  TEXT
    );
    CREATE INDEX feedback_events_batch ON feedback_events (batch_id);`,
+  // 2: app proposals. Every existing batch is live feedback. `proposal` is the draft proposal
+  // as JSON (app-proposal only). A sketch with no area keeps area_app = '' (read back as null).
+  `ALTER TABLE feedback_batches ADD COLUMN kind TEXT NOT NULL DEFAULT 'feedback'
+     CHECK (kind IN ('feedback', 'app-proposal'));
+   ALTER TABLE feedback_batches ADD COLUMN proposal TEXT;`,
 ];
 
 export function migrateApp(db: DatabaseSync, kv: AppKv): number {
@@ -62,10 +76,13 @@ export function migrateApp(db: DatabaseSync, kv: AppKv): number {
 
 export interface Batch {
   id: string;
+  kind: BatchKind;
   status: BatchStatus;
   createdAt: string;
   updatedAt: string;
   submittedAt: string | null;
+  /** app-proposal: the proposal so far (fields may be missing in a draft); feedback: null. */
+  proposal: ProposalDraft | null;
 }
 export interface Item extends ItemFields {
   id: string;
@@ -78,7 +95,9 @@ export interface Item extends ItemFields {
 
 interface BatchRow {
   id: string;
+  kind: string;
   status: string;
+  proposal: string | null;
   created_at: string;
   updated_at: string;
   submitted_at: string | null;
@@ -100,16 +119,32 @@ interface ItemRow {
   updated_at: string;
 }
 
-const toBatch = (r: BatchRow): Batch => ({
-  id: r.id,
-  status: r.status === "submitted" ? "submitted" : "draft",
-  createdAt: r.created_at,
-  updatedAt: r.updated_at,
-  submittedAt: r.submitted_at,
-});
+/** The stored proposal JSON, re-validated on read; anything off reads as an empty draft. */
+function readProposal(text: string | null): ProposalDraft {
+  if (!text) return {};
+  try {
+    const p = parseProposalDraft(JSON.parse(text) as unknown);
+    return p.ok ? p.value : {};
+  } catch {
+    return {};
+  }
+}
+
+const toBatch = (r: BatchRow): Batch => {
+  const kind: BatchKind = r.kind === "app-proposal" ? "app-proposal" : "feedback";
+  return {
+    id: r.id,
+    kind,
+    status: r.status === "submitted" ? "submitted" : "draft",
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    submittedAt: r.submitted_at,
+    proposal: kind === "app-proposal" ? readProposal(r.proposal) : null,
+  };
+};
 
 const toItem = (r: ItemRow): Item => {
-  const area: Area = { app: r.area_app, part: r.area_part };
+  const area: Area | null = r.area_app ? { app: r.area_app, part: r.area_part } : null;
   return {
     id: r.id,
     batchId: r.batch_id,
@@ -141,8 +176,9 @@ export function createStore(db: DatabaseSync) {
     ),
     countByStatus: db.prepare("SELECT COUNT(*) AS n FROM feedback_batches WHERE status = ?"),
     insertBatch: db.prepare(
-      "INSERT INTO feedback_batches (id, status, created_at, updated_at) VALUES (?, 'draft', ?, ?)",
+      "INSERT INTO feedback_batches (id, kind, proposal, status, created_at, updated_at) VALUES (?, ?, ?, 'draft', ?, ?)",
     ),
+    setProposal: db.prepare("UPDATE feedback_batches SET proposal = ?, updated_at = ? WHERE id = ?"),
     touchBatch: db.prepare("UPDATE feedback_batches SET updated_at = ? WHERE id = ?"),
     submitBatch: db.prepare(
       "UPDATE feedback_batches SET status = 'submitted', submitted_at = ?, updated_at = ? WHERE id = ? AND status = 'draft'",
@@ -183,7 +219,21 @@ export function createStore(db: DatabaseSync) {
         toBatch,
       ),
     count: (status: BatchStatus) => n(q.countByStatus.get(status)),
-    createBatch: (id: string, at: string) => void q.insertBatch.run(id, at, at),
+    createBatch: (
+      id: string,
+      at: string,
+      kind: BatchKind = "feedback",
+      proposal: ProposalDraft | null = null,
+    ) =>
+      void q.insertBatch.run(
+        id,
+        kind,
+        kind === "app-proposal" ? JSON.stringify(proposal ?? {}) : null,
+        at,
+        at,
+      ),
+    setProposal: (id: string, proposal: ProposalDraft, at: string) =>
+      void q.setProposal.run(JSON.stringify(proposal), at, id),
     touch: (id: string, at: string) => void q.touchBatch.run(at, id),
     submit: (id: string, at: string) => Number(q.submitBatch.run(at, at, id).changes) === 1,
     deleteBatch: (id: string) => {
@@ -202,15 +252,15 @@ export function createStore(db: DatabaseSync) {
         batchId,
         n(q.maxPosition.get(batchId)) + 1,
         f.note,
-        f.area.app,
-        f.area.part,
+        f.area?.app ?? "",
+        f.area?.part ?? null,
         f.route,
         f.viewport,
         at,
         at,
       ),
     updateItem: (id: string, f: ItemFields, at: string) =>
-      void q.updateItem.run(f.note, f.area.app, f.area.part, f.route, f.viewport, at, id),
+      void q.updateItem.run(f.note, f.area?.app ?? "", f.area?.part ?? null, f.route, f.viewport, at, id),
     setShot: (id: string, s: ScreenshotMeta, at: string) =>
       void q.setShot.run(s.bytes, s.width, s.height, s.sha256, at, id),
     clearShot: (id: string, at: string) => void q.clearShot.run(at, id),

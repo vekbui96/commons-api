@@ -11,16 +11,20 @@ import {
 } from "./files";
 import {
   BATCH_ID,
+  completeProposal,
   inspectPng,
   ITEM_ID,
   LIMITS,
   newBatchId,
   newItemId,
+  parseBatchCreate,
+  parseBatchPatch,
   parseItemCreate,
   parseItemPatch,
   type BatchStatus,
   type InboxState,
   type Parsed,
+  type Proposal,
 } from "./model";
 import { createStore, migrateApp, type Batch, type Item, type Store } from "./store";
 
@@ -149,16 +153,27 @@ export function createFeedbackRouter(deps: FeedbackDeps): {
   router.post(
     "/batches",
     handle((req, res) => {
-      const body = (req.body ?? {}) as unknown;
-      if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).length > 0)
-        throw new HttpError(400, "invalid_body");
+      const { kind, proposal } = parsed(parseBatchCreate((req.body ?? {}) as unknown));
       if (store.count("draft") >= LIMITS.drafts)
         throw new HttpError(409, "too_many_drafts", { max: LIMITS.drafts });
       const id = newBatchId();
-      store.createBatch(id, now());
-      audit(res, id, null, "batch.create");
+      store.createBatch(id, now(), kind, proposal);
+      audit(res, id, null, "batch.create", `kind=${kind}`);
       return { batch: full(store.batch(id)!) };
     }, 201),
+  );
+
+  // App proposals only: replace the draft's proposal (fields may still be missing until submit).
+  router.patch(
+    "/batches/:id",
+    handle((req, res) => {
+      const b = draftOf(req);
+      if (b.kind !== "app-proposal") throw new HttpError(409, "not_a_proposal");
+      const proposal = parsed(parseBatchPatch(req.body));
+      store.setProposal(b.id, proposal, now());
+      audit(res, b.id, null, "proposal.update", `fields=${Object.keys(proposal).sort().join(",")}`);
+      return { batch: full(store.batch(b.id)!) };
+    }),
   );
 
   router.get(
@@ -181,7 +196,7 @@ export function createFeedbackRouter(deps: FeedbackDeps): {
     "/batches/:id/items",
     handle((req, res) => {
       const b = draftOf(req);
-      const fields = parsed(parseItemCreate(req.body));
+      const fields = parsed(parseItemCreate(req.body, b.kind));
       if (store.itemCount(b.id) >= LIMITS.items)
         throw new HttpError(409, "too_many_items", { max: LIMITS.items });
       const id = newItemId();
@@ -198,13 +213,13 @@ export function createFeedbackRouter(deps: FeedbackDeps): {
     handle((req, res) => {
       const b = draftOf(req);
       const item = itemOf(req, b);
-      const patch = parsed(parseItemPatch(req.body));
+      const patch = parsed(parseItemPatch(req.body, b.kind));
       const at = now();
       store.updateItem(
         item.id,
         {
           note: patch.note ?? item.note,
-          area: patch.area ?? item.area,
+          area: patch.area !== undefined ? patch.area : item.area,
           route: patch.route ?? item.route,
           viewport: patch.viewport ?? item.viewport,
         },
@@ -286,12 +301,18 @@ export function createFeedbackRouter(deps: FeedbackDeps): {
     handle((req, res) => {
       const b = draftOf(req);
       const items = store.items(b.id);
-      if (items.length === 0) throw new HttpError(409, "batch_empty");
+      let proposal: Proposal | null = null;
+      if (b.kind === "app-proposal") {
+        // A proposal needs its form filled in; sketches are optional.
+        const p = completeProposal(b.proposal);
+        if (!p.ok) throw new HttpError(409, p.error, p.field ? { field: p.field } : {});
+        proposal = p.value;
+      } else if (items.length === 0) throw new HttpError(409, "batch_empty");
       const at = now();
       // Spool first (atomic, idempotent); the batch becomes read-only only once the loop can see it.
-      const bytes = files.spool(buildBatchFile(b, items, at));
+      const bytes = files.spool(buildBatchFile(b, items, at, proposal));
       if (!store.submit(b.id, at)) throw new HttpError(409, "batch_submitted");
-      audit(res, b.id, null, "batch.submit", `items=${items.length} bytes=${bytes}`);
+      audit(res, b.id, null, "batch.submit", `kind=${b.kind} items=${items.length} bytes=${bytes}`);
       return { batch: full(store.batch(b.id)!) };
     }),
   );
@@ -315,8 +336,13 @@ export function createFeedbackRouter(deps: FeedbackDeps): {
         counts,
         batches: submitted.map((b) => ({
           id: b.id,
+          kind: b.kind,
           submittedAt: b.submittedAt,
           itemCount: b.itemCount,
+          // Proposals: only the name and visibility (the summary and must-haves stay in the batch).
+          ...(b.kind === "app-proposal"
+            ? { proposal: { name: b.proposal?.name ?? null, visibility: b.proposal?.visibility ?? null } }
+            : {}),
           inbox: b.inbox,
         })),
       };
