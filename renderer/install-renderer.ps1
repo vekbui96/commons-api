@@ -105,9 +105,15 @@ $binGrants = @('*S-1-5-18:(OI)(CI)RX', '*S-1-5-32-544:(OI)(CI)F', "*${sid}:(OI)(
 function Set-ProtectedAcl {
     param([string]$Path, [string[]]$Grants)
     New-Item -ItemType Directory -Path $Path -Force | Out-Null
-    & icacls.exe $Path /setowner '*S-1-5-32-544' /C /Q | Out-Null
+    # Grants first: the owner change needs WRITE_OWNER, which only the new grants may give.
     & icacls.exe $Path /inheritance:r /grant:r @Grants /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path" }
+    & icacls.exe $Path /setowner '*S-1-5-32-544' /C /Q 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        # Administrators can always take ownership with the privilege; icacls asks for it only via takeown.
+        & takeown.exe /F $Path /A 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "could not make Administrators the owner of $Path" }
+    }
 }
 
 function Install-OpenScad {
