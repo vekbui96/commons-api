@@ -29,9 +29,10 @@ commons-api/
 │  │  ├─ log.ts         the JSON logger and the build version
 │  │  └─ index.ts       the public interface apps import
 │  │  ├─ github.ts      shared: write one file to a GitHub repo (profiles, nfc-controls)
-│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, loops, profiles, nfc-controls, resume-tailor, feedback)
+│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, loops, profiles, nfc-controls, resume-tailor, feedback, 3d-studio)
 ├─ eslint/              local lint rule: the wall between apps
-├─ runner/              generic AI runner, resume-tailor + hub job types (PowerShell, tasks as Ve; runner/README.md)
+├─ runner/              generic AI runner, resume-tailor + 3d-studio + hub job types (PowerShell, tasks as Ve; runner/README.md)
+├─ renderer/            the 3d-studio's sandboxed OpenSCAD renderer (PowerShell task as Ve; renderer/README.md)
 ├─ scripts/             check-app.ps1 (one app), build.mjs (dist/), deploy.ps1, backup-db.mjs + install-backup-task.ps1, secure-data-acl.ps1
 ├─ test/                server tests, lint-rule tests, a fixture app
 ├─ vendor/node-kit/     @homelab/node-kit, vendored (never edit; scripts/sync-node-kit.mjs)
@@ -129,6 +130,12 @@ PowerShell script (`scripts/check-app.ps1`), for this Windows box.
 | `COMMONS_FEEDBACK_SPOOL_DIR`      | `D:\services\commons-feedback`            | `feedback`: the spool the Commons loop reads (`outbox\`, `processed\`, `status\`); created with its ACL by `scripts/feedback-spool.ps1` (deploy), never by the API                                  |
 | `COMMONS_FEEDBACK_DATA_DIR`       | `feedback\` next to the database          | `feedback`: screenshots of every batch (`<batchId>\<itemId>.png`)                                                                                                                                   |
 | `COMMONS_FEEDBACK_PRIVATE_ORIGIN` | the 8445 origin                           | `feedback`: the only browser origin its routes accept (plus loopback outside production)                                                                                                            |
+| `COMMONS_STUDIO_DATA_DIR`         | `3d-studio\` next to the database         | `3d-studio`: uploads and renders (`uploads\<projectId>\`, `renders\<projectId>\<renderId>\`)                                                                                                        |
+| `COMMONS_STUDIO_AI_DIR`           | `D:\services\resume-ai`                   | `3d-studio`: the AI runner folder (the `studio.*` types)                                                                                                                                            |
+| `COMMONS_STUDIO_AI_TASK`          | `\AI\runner-background`                   | `3d-studio`: the runner's background lane task                                                                                                                                                      |
+| `COMMONS_STUDIO_RENDER_DIR`       | `D:\services\studio-render`               | `3d-studio`: the renderer folder (`queue\`, `out\`, `bin\config.json`)                                                                                                                              |
+| `COMMONS_STUDIO_RENDER_TASK`      | `\Commons\studio-render`                  | `3d-studio`: the renderer task commons-api starts with `schtasks /run`                                                                                                                              |
+| `COMMONS_STUDIO_PRIVATE_ORIGIN`   | the 8445 origin                           | `3d-studio`: the only browser origin its routes accept (plus loopback)                                                                                                                              |
 
 ## Shared kit, logs and request IDs
 
@@ -311,3 +318,14 @@ inheritance off, SYSTEM + Administrators full, `VeBui` modify, nobody else; back
 up to `D:\backups\commons-api\` and rolls back if the verify fails. `-Check` verifies unelevated;
 `-Rollback <backup>` or `-Remove` (only when empty) undo it. Screenshots of every batch also stay
 in `data\feedback\` (private data ACL); nothing deletes them yet.
+
+## 3D studio renderer
+
+The `3d-studio` app never runs OpenSCAD itself. It queues `D:\services\studio-render\queue\<renderId>.json`
+(the guarded script + validated `-D` pairs) and starts the on-demand task `\Commons\studio-render`
+(S4U as Ve, Limited), which runs `renderer/render-job.ps1`: OpenSCAD (pinned, under
+`D:\services\openscad\`) under the AI runner's reduced token plus a job object, in an empty work dir,
+with a time limit and output caps. Install, self-test and undo: `renderer/install-renderer.ps1`
+(elevated; dry run by default). Design and sandbox: `renderer/README.md`. The AI steps are runner
+types `studio.spec`, `studio.cad`, `studio.review` (`runner/types/`, installed with
+`runner/install-runner.ps1 -BinOnly`).

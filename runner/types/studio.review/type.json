@@ -1,0 +1,29 @@
+{
+  "_readme": "3D studio (Commons app 3d-studio), step 4: compares the four rendered previews (one 2x2 sheet) with Ve's original pictures and the spec checklist; answers pass, or a list of concrete fixes that commons-api sends back to studio.cad (up to 2 automatic rounds). Gemini only (images), a newer flash model first, the default as the fallback when it is unavailable. Public: printable objects only. No tools.",
+  "callers": ["commons"],
+  "priority": "normal",
+  "lane": "background",
+  "models": {
+    "normal": ["gemini:gemini-3.8-flash", "gemini:@default"],
+    "no-opus": ["gemini:gemini-3.8-flash", "gemini:@default"],
+    "unknown": ["gemini:gemini-3.8-flash", "gemini:@default"],
+    "hold": ["gemini:gemini-3.8-flash", "gemini:@default"]
+  },
+  "effort": "medium",
+  "maxTurns": 3,
+  "timeoutMinutes": 4,
+  "maxBudgetUsd": 0.1,
+  "dailyCap": 30,
+  "capGroup": "studio.review",
+  "tools": [],
+  "sensitivity": "public",
+  "images": true,
+  "input": [
+    { "name": "spec", "maxChars": 40000, "required": true },
+    { "name": "description", "maxChars": 4000 },
+    { "name": "model", "maxChars": 20000 },
+    { "name": "pictures", "maxChars": 600, "required": true }
+  ],
+  "requiredKeys": ["verdict", "fixes", "notes"],
+  "nonEmptyKeys": ["verdict"]
+}

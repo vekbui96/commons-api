@@ -1,0 +1,28 @@
+{
+  "_readme": "3D studio (Commons app 3d-studio), step 2: turns Ve's confirmed spec checklist into ONE OpenSCAD script whose key measurements are named top-level parameters with Customizer range comments; no include/use/import/surface and no file access (commons-api refuses such a script before any render). Also the fix rounds: the review's fixes or a render error plus the previous script. codex (Ve's ChatGPT plan) first, Claude (Sonnet) as the fallback when codex is off or unavailable; codex only on hold. Public: the checklist describes a printable part. No tools.",
+  "callers": ["commons"],
+  "priority": "normal",
+  "lane": "background",
+  "models": {
+    "normal": ["codex:gpt-6.2-sol", "@fallback"],
+    "no-opus": ["codex:gpt-6.2-sol", "@fallback"],
+    "unknown": ["codex:gpt-6.2-sol", "@fallback"],
+    "hold": "codex:gpt-6.2-sol"
+  },
+  "effort": "medium",
+  "maxTurns": 3,
+  "timeoutMinutes": 10,
+  "maxBudgetUsd": 1.0,
+  "dailyCap": 20,
+  "capGroup": "studio.cad",
+  "tools": [],
+  "sensitivity": "public",
+  "input": [
+    { "name": "spec", "maxChars": 40000, "required": true },
+    { "name": "description", "maxChars": 4000 },
+    { "name": "fixes", "maxChars": 8000 },
+    { "name": "previous", "maxChars": 100000 }
+  ],
+  "requiredKeys": ["script", "notes"],
+  "nonEmptyKeys": ["script"]
+}

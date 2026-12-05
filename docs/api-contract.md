@@ -1208,7 +1208,7 @@ Download names: `<project-slug>-v<n>[-<values-hash6>].stl|3mf` (slug: the name l
   "values": { "width": 40 },                  // every parameter's value used (defaults filled in)
   "queuePosition": 1,                         // while queued: 1 = next; else null
   "stats": null,                              // when ready: { "triangles", "bbox": { "min": [x,y,z], "max": [x,y,z], "size": [x,y,z] } (mm), "renderMs", "stlBytes", "threemfBytes" }
-  "files": null,                              // when ready: { "stl", "3mf", "previews": { "iso", "front", "side", "top", "sheet" } } paths under /api/apps/3d-studio/
+  "files": null,                              // when ready: { "stl", "3mf", "previews": { "iso", "front", "side", "top", "sheet" } } relative paths: append to /api/apps/3d-studio/ (e.g. "renders/str_…/model.stl")
   "createdAt": "…", "finishedAt": null
 }
 // preset
@@ -1266,7 +1266,8 @@ against the project's current version (`400 invalid_value` / `unknown_param`).
 100000 characters; **refused** (`400 script_forbidden`, `statement` names it) when, outside comments and
 strings, they use `include`, `use`, `import` (any form), `surface`, the `dxf_*` and `import_*` modules or
 functions, or a `file =` argument: no file access of any kind. Parameters are the top-level assignments of
-a literal (number, `true`/`false`, string); a `/* [Hidden] */` group hides the ones after it.
+a literal (number, `true`/`false`, string) before the first `module` or `function`, except `$` variables;
+a `/* [Hidden] */` group hides the ones after it.
 
 **Polling.** While a project's `state` is `reading`, `modelling`, `rendering` or `reviewing`, or a render
 is `queued`/`rendering`, the UI polls `GET /projects/:id` (or `GET /renders/:id`) every 2 s.
