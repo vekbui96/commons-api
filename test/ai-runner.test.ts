@@ -127,6 +127,7 @@ describe.skipIf(!available)("runner/lib.ps1 job types", () => {
       "gemini.task",
       "resume.analyse",
       "resume.rewrite",
+      "runner.geminiimage",
       "runner.ping",
       "runner.pingcodex",
       "runner.pinggemini",

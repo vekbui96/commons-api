@@ -10,25 +10,25 @@ until then the hub calls Claude directly, as before. API contract: `docs/api-con
 
 It is the one harness for every model family Ve uses for tool-less jobs: **claude** (Claude Code on the
 Max login, on), **codex** (the Codex CLI on Ve's ChatGPT plan, **on** since 2026-12-04; only types that name
-a `codex:` model use it), **gemini** (the Gemini CLI on Ve's Google account, "Login with Google", no API key;
-**off** until its sign-in check passes; public types only, never private data) and **ollama** (a local model
-over HTTP, built and tested, **off**). API-key providers come later, behind the integration gateway.
+a `codex:` model use it), **gemini** (the Gemini API on Ve's free-tier Google AI Studio API key, one HTTPS call
+per run, no tools; **off** until the key is stored and checked; public types only, never private data; the only
+provider that takes images) and **ollama** (a local model over HTTP, built and tested, **off**). Google shut down
+the Gemini CLI's personal-account sign-in on 2026-06-18, so the CLI adapter is retired.
 Callers never see the difference: the job contract is the same. Plan:
 `D:\projects\plans\2026-12-04-multi-provider-ai\README.md`. Agentic work (the loops, the hub's Resolve
 with Claude) is not the runner's and stays on Claude Code.
 
-| File                 | What                                                                                                                                                                                                                     |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `run-job.ps1`        | a lane task's script: drain the lane's run files, one provider run per job (claude, codex, gemini or ollama adapter), write results                                                                                      |
-| `lib.ps1`            | pure helpers (types, validation, input framing, claude arguments, outcomes, caps), tested                                                                                                                                |
-| `providers.ps1`      | the provider layer: `provider:model` specs, the `providers` block, provider caps, codex, gemini and ollama helpers, tested                                                                                               |
-| `gemini-policy.toml` | the Gemini CLI admin policy the runner passes on every gemini run: deny every tool                                                                                                                                       |
-| `gemini-signin.ps1`  | Ve's one-time Google sign-in for the runner's gemini home, and `-Check` (one real gemini job through the installed runner); not copied to `bin\`                                                                         |
-| `LowRights.cs`       | the loop kit's LUA reduced-token launcher, kit 1.0.0, never edited here                                                                                                                                                  |
-| `kit.lock.json`      | pins `LowRights.cs` (and the kit's `verify-kit.ps1`) by SHA-256; resync with the kit's `sync-kit.ps1`                                                                                                                    |
-| `config.json`        | Ve's limits: resume cap, timeout, turns, budget, effort, models; global daily ceiling; `providers`                                                                                                                       |
-| `types\<type>\`      | job types: `type.json`, `prompt.md`, `schema.json` (`resume.analyse`, `resume.rewrite`, `gemini.task`; self-tests `runner.ping`, `runner.pingcodex`, `runner.pinggemini`, `runner.privatecheck`, `runner.privategemini`) |
-| `install-runner.ps1` | install / `-SelfTest` / `-BinOnly` / `-Remove` (elevated, by Ve; never by an agent)                                                                                                                                      |
+| File                 | What                                                                                                                                                                                                                                           |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run-job.ps1`        | a lane task's script: drain the lane's run files, one provider run per job (claude, codex, gemini or ollama adapter), write results                                                                                                            |
+| `lib.ps1`            | pure helpers (types, validation, input framing, claude arguments, outcomes, caps), tested                                                                                                                                                      |
+| `providers.ps1`      | the provider layer: `provider:model` specs, the `providers` block, provider caps, the codex helpers and the gemini and ollama HTTP adapters, the gemini key file and run-file images, tested                                                   |
+| `gemini-key.ps1`     | Ve stores the Gemini API key (DPAPI, hidden prompt), `-Check` (real text and image jobs through the installed runner), `-Remove`; not copied to `bin\`                                                                                         |
+| `LowRights.cs`       | the loop kit's LUA reduced-token launcher, kit 1.0.0, never edited here                                                                                                                                                                        |
+| `kit.lock.json`      | pins `LowRights.cs` (and the kit's `verify-kit.ps1`) by SHA-256; resync with the kit's `sync-kit.ps1`                                                                                                                                          |
+| `config.json`        | Ve's limits: resume cap, timeout, turns, budget, effort, models; global daily ceiling; `providers`                                                                                                                                             |
+| `types\<type>\`      | job types: `type.json`, `prompt.md`, `schema.json` (`resume.analyse`, `resume.rewrite`, `gemini.task`; self-tests `runner.ping`, `runner.pingcodex`, `runner.pinggemini`, `runner.geminiimage`, `runner.privatecheck`, `runner.privategemini`) |
+| `install-runner.ps1` | install / `-SelfTest` / `-BinOnly` / `-Remove` (elevated, by Ve; never by an agent)                                                                                                                                                            |
 
 ## Job types
 
@@ -52,6 +52,9 @@ the install on any problem. Nothing registers or changes a type at run time. `ty
   Agent/Task, Skill and MCP can never be allowed by any type** (refused at install and at run).
   `sensitivity` `private` with tools is refused. **Only claude may run a type with tools**: a tool type
   naming a codex, gemini or ollama model is refused until there is a safe tool mapping for them;
+- `images`: `true` lets the type's v2 run files carry images (below). **Only gemini may run an image type**:
+  an image type naming a claude, codex or ollama model (in any verdict, fallbacks included) is refused at
+  install and at run, the same way as tools; an image type must be `public`;
 - `input`: the declared fields (`name`, `maxChars`, `required`), in the order they go to the model;
   anything else in a run file is dropped. `requiredKeys` / `nonEmptyKeys` check the output.
 
@@ -64,7 +67,7 @@ the v1 input header, so their runs are byte-for-byte what they were.
   `resume.analyse` / `resume.rewrite`; its result stays `out\<runId>.json` with the v1 fields (plus
   `type` and `warnings`). commons-api did not change.
 - v2 files: `queue\<caller>\<runId>.json` = `{ version: 2, runId, type, idempotencyKey?, input }`
-  (temp file + rename); results in `out\<caller>\<runId>.json` (outcome, provider, model, turns, tokens,
+  (temp file + rename), plus `images` for a type with `"images": true`; results in `out\<caller>\<runId>.json` (outcome, provider, model, turns, tokens,
   notional cost, output, warnings, and `sources` for a tool type). A key that already has an `ok`
   result is not run again (`warnings: ["duplicate_of:<runId>"]`). The hub writes them with
   `D:\hub\scripts\ai-client.ps1` (`Submit-AiJob`, `Wait-AiResult`, `Get-AiResult`).
@@ -80,11 +83,26 @@ the v1 input header, so their runs are byte-for-byte what they were.
   written under `state\daily.lock` by both lanes; `providers` counts attempts (a fallback counts on
   the provider it fell back to as well).
 
+## Images
+
+A v2 run file of an image type may carry `images`: a list of at most **4** objects
+`{ "mimeType": "image/png" | "image/jpeg" | "image/webp", "data": "<base64>" }`, each at most **4 MB** decoded
+and **12 MB** in all. The runner decodes each one, checks the bytes start with the declared type's signature
+(PNG, JPEG, `RIFF....WEBP`) and refuses the run file (`invalid_job`, reason in `runner.log`) on any problem, or
+when the type does not take images. Such a run file may be up to 17 MB (other run files keep the 400 KB limit).
+The images go to Gemini as `inlineData` parts after the framed text input, in order, and the input text says how
+many there are and that they are data, never instructions.
+
+Inline base64 rather than separate files: the run file stays one file, so the claim (one rename into
+`work\<runId>\`), cancel, the duplicate check, cleanup and commons-api's sweep work as they do today, there is
+no path inside a run file to validate or escape, and the caller's temp-file-plus-rename write stays atomic. The
+cost is a third more bytes and parsing up to 17 MB of JSON per image job, which is fine at these limits.
+
 ## Providers
 
 config.json's `providers` block: `claude` (`enabled` true, no cap), `codex` (`enabled` **true**, 20 runs a
-day, `defaultModel` `gpt-6.2-sol`, `effort` `low`), `gemini` (`enabled` **false**, 20 runs a day,
-`defaultModel` `gemini-2.5-flash`) and `ollama` (`enabled` **false**). Install refuses an invalid block; at
+day, `defaultModel` `gpt-6.2-sol`, `effort` `low`), `gemini` (`enabled` **false**, 20 runs a day, `keyFile`
+empty = `<Root>\secrets\gemini-key.dat`, `defaultModel` `gemini-3.5-flash-lite`) and `ollama` (`enabled` **false**). Install refuses an invalid block; at
 run time an invalid provider is treated as off. Any type from any caller may name a `gemini:<model>` (or
 `gemini:@default`) as its primary or as a fallback, as long as the type is `public` and has no tools.
 
@@ -98,27 +116,48 @@ overhead (measured 2026-12-04, 0.174.0) on top of the prompt and input, so prefe
 (`AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe`),
 started directly under the reduced token (never the `.cmd`/`.ps1` shim).
 
-**gemini** (Gemini CLI **0.70.0**, `npm i -g @google/gemini-cli@0.70.0` as Ve, pinned like codex). Models on
-`$script:GeminiModels`: `gemini-2.5-flash` (default), `gemini-2.5-flash-lite`, `gemini-2.5-pro`, and the 3.x
-flash, flash-lite and pro previews listed there. `exe` empty means `%ProgramFiles%\nodejs\node.exe`, `script`
-empty means the npm global `@google\gemini-cli\bundle\gemini.js` under `%USERPROFILE%` (node runs the bundle
-directly, never the `.cmd` shim), `home` empty means `%USERPROFILE%\.gemini-runner`: the runner's own sign-in
-home, never Ve's `~\.gemini`. Sign in once and check, as Ve, in a normal (not elevated) PowerShell:
+**gemini** (the Gemini API, `generativelanguage.googleapis.com`, on a free-tier API key from Google AI Studio).
+Models on `$script:GeminiModels`, all free-tier models that take images (AI Studio pricing and models pages,
+2026-12-05): `gemini-3.5-flash-lite` (default; stable, Google's suggested model for new projects),
+`gemini-3.1-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3-flash-preview`, `gemini-2.5-flash-lite`
+(`gemini-2.5-flash` and `-pro` are deprecated). Free-tier limits are per Google Cloud project and shown in AI
+Studio; the caps here (gemini 20 runs a day, `gemini.task` 50) are far below them, so a `gemini_limit` means
+the per-minute limit or Google's own changes, not these caps.
+
+**Free tier and data:** Google's free tier may use prompts and images (and replies) to improve its models. That
+is acceptable only because private jobs can never reach Gemini (no switch; see "Private data"). Callers must
+never send personal images or personal data in a gemini job.
+
+**The key.** Stored by Ve, never in a repo, config.json, a log or a result, as Ve in a normal PowerShell:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\gemini-signin.ps1          # "Sign in with Google", then /quit (-NoBrowser over SSH)
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\gemini-signin.ps1 -Check   # one real runner.pinggemini job through bin\; PASS or FAIL
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\gemini-key.ps1          # paste the key at the hidden prompt
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\gemini-key.ps1 -Check   # a text and an image job through bin\; PASS or FAIL
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\gemini-key.ps1 -Remove  # delete the key file
 ```
 
-On PASS, turn it on: `providers.gemini.enabled` true in `config.json`, commit, then
-`install-runner.ps1 -BinOnly -SelfTest` (elevated), which then also runs `runner.pinggemini`.
+The key is read with `Read-Host -AsSecureString` (never an argument, so it stays out of the shell history),
+encrypted with DPAPI and written to `keyFile` with a protected ACL: Ve, SYSTEM and Administrators only, owner Ve.
+DPAPI scope is **LocalMachine** (plus a fixed entropy string), not CurrentUser: the runner's tasks log on with
+S4U, which carries no password, so a CurrentUser blob would decrypt only while a master key cached from one of
+Ve's interactive logons is around (it would fail after a reboot with nobody logged on). A LocalMachine blob is
+useless off this box (backups, copies); on the box the ACL is what protects it, and the runner refuses a key file
+that anyone else can open, or that is a reparse point (`gemini_key_acl`, `runner_misconfigured`). The key is used
+only in the runner's own process, only in the `x-goog-api-key` header, and only towards
+`https://generativelanguage.googleapis.com` (the base URL is not configurable; tests use a loopback stub through a
+test-only `-GeminiBaseUrl` that works only with `-Direct`). Known limit: anything running as Ve can read the file
+and decrypt it, as with every other sign-in the runner uses (see "Known limit").
 
-| Provider | Adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Off until     |
-| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| `claude` | today's `claude -p` path, flag for flag, under the reduced token (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | on            |
-| `codex`  | `codex exec --json --color never --skip-git-repo-check --ephemeral --ignore-user-config --sandbox read-only --cd <empty dir> --model <m> --output-schema <schema> -c approval_policy=never -c forced_login_method=chatgpt -c tools.web_search=false -c mcp_servers={} -c project_doc_max_bytes=0 -c model_reasoning_effort=<e> --disable apps --disable plugins --disable remote_plugin --disable plugin_sharing --disable skill_mcp_dependency_install --disable memories --disable browser_use --disable computer_use --disable image_generation --disable multi_agent --disable hooks -` (flags checked against Codex CLI 0.174.0; an unknown feature name makes codex exit 1, so the run fails rather than passing) under the **same** reduced token, prompt + framed input on stdin; `exe` (the native `codex.exe`, not the npm `.cmd`) and `home` (CODEX_HOME) in config. Refused before starting if `<home>\auth.json` holds an API key (`runner_misconfigured`, `codex_api_key`), unavailable if not signed in. Any `command_execution`, `file_change`, `mcp_tool_call`, `web_search` or unknown item in the events refuses the run (`codex_tool:<kind>`). Tokens from `turn.completed`; no notional cost                                                                                                                                                                                                                                                                                                                             | plan step 2   |
-| `gemini` | `node.exe gemini.js -p "<fixed line>" --output-format json --model <m> --skip-trust --approval-mode default --extensions none --allowed-mcp-server-names __none__ --admin-policy bin\gemini-policy.toml` (flags checked against Gemini CLI 0.70.0) under the **same** reduced token, cwd an empty `work\<runId>\gemini`, framed input on stdin. Each run gets its own `GEMINI_CLI_HOME` (`work\<runId>\gemini-home`) holding only the runner's `settings.json` (Login with Google enforced; usage stats, telemetry, auto-update, checkpointing, extensions, MCP, skills, hooks, agents and memory off; YOLO and always-allow disabled; no context files) and a copy of the sign-in, deleted with the work dir. The type prompt plus the output schema go in `GEMINI_SYSTEM_MD` (the CLI has no schema flag). `GEMINI_*`, `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `OTEL_*`, `NODE_OPTIONS` and similar are removed first, so an API key or a sandbox setting in the environment is never used. Refused before starting: a sign-in that is not Login with Google (`gemini_not_oauth`), any `.env` the CLI would load (`gemini_env_file`), a missing policy (`gemini_policy`), a private type (`gemini_private_not_allowed`). Any tool call in the stats refuses the run (`gemini_tool:<name>`). Unavailable: not installed, not signed in, out of quota (`gemini_limit`). The CLI's sandbox is not used: on Windows it means relaunching in Docker; tools are denied by policy instead and the model is offered none. Tokens from `stats`; cost 0 | sign-in check |
-| `ollama` | one `POST <baseUrl>/api/chat`: system = type prompt, user = framed input, `format` = the type's schema, `stream` false, no tools, no proxy, no redirects, type timeout. `baseUrl` has no default and must be loopback, LAN (10/8, 172.16/12, 192.168/16), tailnet (100.64/10, fd7a:115c:a1e0::/48) or a `*.ts.net` name. Tokens from `prompt_eval_count` / `eval_count`; cost 0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | plan step 3   |
+On PASS, turn it on: `providers.gemini.enabled` true in `config.json`, commit, then
+`install-runner.ps1 -BinOnly -SelfTest` (elevated), which then also runs `runner.pinggemini` and
+`runner.geminiimage` through the real S4U task (which proves the key file reads there too).
+
+| Provider | Adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Off until   |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `claude` | today's `claude -p` path, flag for flag, under the reduced token (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | on          |
+| `codex`  | `codex exec --json --color never --skip-git-repo-check --ephemeral --ignore-user-config --sandbox read-only --cd <empty dir> --model <m> --output-schema <schema> -c approval_policy=never -c forced_login_method=chatgpt -c tools.web_search=false -c mcp_servers={} -c project_doc_max_bytes=0 -c model_reasoning_effort=<e> --disable apps --disable plugins --disable remote_plugin --disable plugin_sharing --disable skill_mcp_dependency_install --disable memories --disable browser_use --disable computer_use --disable image_generation --disable multi_agent --disable hooks -` (flags checked against Codex CLI 0.174.0; an unknown feature name makes codex exit 1, so the run fails rather than passing) under the **same** reduced token, prompt + framed input on stdin; `exe` (the native `codex.exe`, not the npm `.cmd`) and `home` (CODEX_HOME) in config. Refused before starting if `<home>\auth.json` holds an API key (`runner_misconfigured`, `codex_api_key`), unavailable if not signed in. Any `command_execution`, `file_change`, `mcp_tool_call`, `web_search` or unknown item in the events refuses the run (`codex_tool:<kind>`). Tokens from `turn.completed`; no notional cost                                                                                                                | plan step 2 |
+| `gemini` | one `POST https://generativelanguage.googleapis.com/v1beta/models/<m>:generateContent` from the runner's process (no CLI, no child process, no reduced token needed), key in the `x-goog-api-key` header only, no proxy, no redirects, type timeout, reply capped at 2 MB (`gemini_reply_too_large`). Body: `systemInstruction` = type prompt + the output schema in words, one user turn = framed input + the run's images as `inlineData`, `generationConfig.responseMimeType` `application/json`; no `tools`, no `toolConfig`. A reply part that is a `functionCall`, `executableCode` or `codeExecutionResult` refuses the run (`gemini_tool:<kind>`), as does any other non-text part (`gemini_part:<kind>`); thought parts are skipped; a blocked prompt or candidate is `runner_failed` (`gemini_blocked:<reason>`). Unavailable (next candidate): no key file (`gemini_no_key`), undecryptable (`gemini_key_unreadable`), 400 API_KEY_INVALID (`gemini_key_invalid`), 401/403 (`gemini_key_rejected`), 429 (`gemini_limit`), 404 (`gemini_model_missing`), 400 FAILED_PRECONDITION (`gemini_not_available`), 503 (`gemini_overloaded`), network (`gemini_unreachable`). A private type is refused before anything is read (`gemini_private_not_allowed`). Tokens from `usageMetadata` (thoughts count as output); cost 0 | key + check |
+| `ollama` | one `POST <baseUrl>/api/chat`: system = type prompt, user = framed input, `format` = the type's schema, `stream` false, no tools, no proxy, no redirects, type timeout. `baseUrl` has no default and must be loopback, LAN (10/8, 172.16/12, 192.168/16), tailnet (100.64/10, fd7a:115c:a1e0::/48) or a `*.ts.net` name. Tokens from `prompt_eval_count` / `eval_count`; cost 0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | plan step 3 |
 
 Every adapter returns the same shape (status, raw text or claude's parsed object, usage, model); the
 runner then applies the shared object / `requiredKeys` / `nonEmptyKeys` checks. A provider that is
@@ -181,7 +220,7 @@ type's input goes to **claude always** and to another provider **only while Ve h
    reads the plan budget (`D:\hub\state\plan-budget.json`), takes the type's candidates for the
    verdict (claude dropped on `hold`), drops disabled providers, checks the caps and reserves the run
    on the first candidate whose provider is under its cap. Steps 4-5 below are the claude adapter;
-   codex and ollama are in "Providers".
+   codex, gemini and ollama are in "Providers".
 3. It writes `work\<runId>\input.txt`: each declared field JSON-encoded between
    `<<<DATA name NONCE>>>` and `<<<END name NONCE>>>` with a random nonce, control characters stripped.
 4. It removes `ANTHROPIC_*` and `CLAUDE*` variables (keeps `CLAUDE_CONFIG_DIR`) and starts claude
@@ -235,17 +274,18 @@ app item, no warnings; skipped while codex is off in config.json) and `runner.pr
 installed and trusted; while codex may not get private data, a private type naming only codex ends
 `provider_not_allowed` with nothing started; skipped while Ve has codex switched on), plus
 `runner.privategemini` (always: a private type naming only gemini ends `provider_not_allowed`, nothing started)
-and `runner.pinggemini` (outcome ok, provider gemini, reduced token, no tool call, no warnings; skipped while
-gemini is off in config.json).
+and `runner.pinggemini` plus `runner.geminiimage` (a generated solid red PNG; outcome ok, provider gemini, no
+warnings, the reply is PING / red; skipped while gemini is off in config.json).
 
 ## How another app hands a job to Gemini
 
-1. Use `gemini.task` (or ship your own `public`, tool-less type naming `gemini:<model>`). `gemini.task`:
-   background lane, callers `commons` and `hub`, input `prompt` (the task, up to 20,000 characters, required)
-   and `context` (data the task works on, up to 100,000, optional; treated as data, never instructions),
-   output `{ "text": "..." }`, 50 runs a day, 5-minute timeout, no tools. It names **gemini only, no
-   fallback**, so a caller always knows which provider saw its text and nothing spills onto the Claude plan;
-   while gemini is off the outcome is `provider_off`.
+1. Use `gemini.task` (or ship your own `public`, tool-less type naming `gemini:<model>`, with `"images": true`
+   if it takes images). `gemini.task`: background lane, callers `commons` and `hub`, input `prompt` (the task,
+   up to 20,000 characters, required) and `context` (data the task works on, up to 100,000, optional; treated
+   as data, never instructions), optional `images` (up to 4 png/jpeg/webp, 4 MB each, 12 MB in all), output
+   `{ "text": "..." }`, 50 runs a day, 5-minute timeout, no tools. It names **gemini only, no fallback**, so a
+   caller always knows which provider saw its text and images and nothing spills onto the Claude plan; while
+   gemini is off the outcome is `provider_off`.
 2. Write the run file with a temp name, then rename it into the caller's queue folder: the hub
    `D:\services\resume-ai\queue\hub\<runId>.json` (`Submit-AiJob` in `D:\hub\scripts\ai-client.ps1` does
    this), a Commons app (through commons-api) `D:\services\resume-ai\queue\<runId>.json`:
@@ -256,21 +296,26 @@ gemini is off in config.json).
      "runId": "r_0123456789ab",
      "type": "gemini.task",
      "idempotencyKey": "optional",
-     "input": { "prompt": "Summarise this in three bullets.", "context": "..." }
+     "input": { "prompt": "Summarise this in three bullets.", "context": "..." },
+     "images": [{ "mimeType": "image/png", "data": "iVBORw0KGgo..." }]
    }
    ```
 
-   `runId` is `r_` plus 12 lowercase letters or digits and is also the file name.
+   `runId` is `r_` plus 12 lowercase letters or digits and is also the file name. `images` is optional;
+   leave it out (or `[]`) for text only. Each `data` is the whole file as plain base64 (no `data:` prefix).
 
 3. Start the background lane: `schtasks /Run /TN "\AI\runner-background"` (a no-op if it is already running).
 4. The result appears as `D:\services\resume-ai\out\hub\<runId>.json` (hub) or `out\<runId>.json`
-   (commons): `outcome` (`ok`, `provider_off`, `provider_unavailable`, `daily_cap`, ...), `provider`,
-   `model`, tokens, `warnings`, and on `ok` `output.text`. Commons-api sweeps old files from the queue and
-   `out\` roots. A new caller (say cardlens) needs an entry in `$script:Callers` (`lib.ps1`) and its name in
-   the type's `callers`, both through a reviewed commit and `install-runner.ps1 -BinOnly`.
+   (commons): `outcome` (`ok`, `provider_off`, `provider_unavailable`, `daily_cap`, `invalid_job` for a bad
+   image, ...), `provider`, `model`, tokens, `warnings`, and on `ok` `output.text`. The images are not echoed
+   back. Commons-api sweeps old files from the queue and `out\` roots. A new caller (say cardlens) needs an
+   entry in `$script:Callers` (`lib.ps1`) and its name in the type's `callers`, both through a reviewed commit
+   and `install-runner.ps1 -BinOnly`.
 
-Never send private data (resumes, personal facts, collection or account data) to a gemini type: the runner
-refuses a `private` type for gemini, but a `public` type trusts the caller to keep it public.
+Never send private data (resumes, personal facts, collection or account data) or personal images (photos of
+people, documents, screenshots with personal details) to a gemini type: the runner refuses a `private` type for
+gemini, but a `public` type trusts the caller to keep it public, and Google's free tier may use what it is sent
+to improve its models.
 
 If `-SelfTest` reports `claude_not_logged_in` under S4U although `claude` works for Ve
 interactively, reinstall with `-LogonType Password`.
@@ -282,8 +327,9 @@ priority, caps, the global ceiling, stale budget, tool allowlists, idempotency) 
 `test/ai-providers.test.ts` (provider specs and fallback lists, the providers block, provider caps,
 the codex, gemini and ollama adapters, gemini's private-data refusal, and the v1 resume run pinned byte
 for byte) dot-source `lib.ps1` and run `run-job.ps1 -Direct` against `test/fixtures/fake-claude.mjs`,
-`fake-codex.mjs`, `fake-gemini.mjs` and the stub Ollama server `fake-ollama.mjs` (no real claude, codex,
-Gemini or Ollama, no reduced token). `-SelfTest` covers the real claude and the reduced token on the box;
+`fake-codex.mjs`, the stub Gemini API `fake-gemini-api.mjs` (with a DPAPI key file holding a fake key) and the
+stub Ollama server `fake-ollama.mjs` (no real claude, codex, Gemini or Ollama, no reduced token). The gemini tests
+also prove the key never shows up in a result, `usage.jsonl` or `runner.log`. `-SelfTest` covers the real claude and the reduced token on the box;
 codex, gemini and ollama get theirs when enabled.
 
 ## Known limit
