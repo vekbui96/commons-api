@@ -417,7 +417,38 @@ $script:GeminiApiBase = 'https://generativelanguage.googleapis.com'
 $script:GeminiKeyFileDefault = 'secrets\gemini-key.dat'
 # DPAPI optional entropy: domain separation only (public; the machine key and the file ACL protect the key).
 $script:GeminiKeyEntropy = 'commons-ai-runner/gemini-key/v1'
-$script:GeminiKeyPattern = '^[A-Za-z0-9_-]{30,128}$'
+# Any printable ASCII with no spaces: legacy keys are AIza..., newer AI Studio keys start AQ. (with a dot).
+# The shape check only stops pasting mistakes; the real call to Google decides whether a key is valid.
+$script:GeminiKeyPattern = '^[\x21-\x7E]{20,256}$'
+
+# Pasted text -> the key: strips zero-width characters, BOMs and NBSPs, surrounding whitespace and
+# newlines, and surrounding quotes (straight or curly). Does not validate (Get-GeminiKeyInputProblem does).
+function ConvertTo-GeminiKeyInput {
+    param([AllowEmptyString()][AllowNull()][string]$Raw)
+    if ($null -eq $Raw) { return '' }
+    $s = $Raw -replace '[\u200B-\u200D\u2060\uFEFF\u00A0]', ''
+    $s = $s.Trim()
+    $quotes = @([char]0x22, [char]0x27, [char]0x60, [char]0x201C, [char]0x201D, [char]0x2018, [char]0x2019)
+    while ($s.Length -ge 2 -and $quotes -contains $s[0] -and $quotes -contains $s[$s.Length - 1]) {
+        $s = $s.Substring(1, $s.Length - 2).Trim()
+    }
+    return $s
+}
+
+# '' when the (normalised) key has the right shape, else a diagnosis that never includes the key or any
+# part of it: only its length and which kinds of character were wrong.
+function Get-GeminiKeyInputProblem {
+    param([AllowEmptyString()][AllowNull()][string]$Key)
+    if (-not $Key) { return 'Nothing was pasted (the key is empty).' }
+    if ($Key -cmatch $script:GeminiKeyPattern) { return '' }
+    $why = @()
+    if ($Key -match '[\x00-\x1F\x7F]') { $why += "it has control characters: Ctrl+V didn't paste; right-click to paste in this window" }
+    if ($Key -match '[^\x00-\x7F]') { $why += 'it has non-ASCII characters (a curly quote, an accent or similar)' }
+    if ($Key -match ' ') { $why += 'it has spaces' }
+    if ($Key.Length -lt 20) { $why += 'it is shorter than 20 characters' }
+    if ($Key.Length -gt 256) { $why += 'it is longer than 256 characters' }
+    return ("The pasted value is $($Key.Length) characters long; " + ($why -join '; ') + '.')
+}
 $script:GeminiMaxResponseBytes = 2MB
 # Images (v2 run files of a type with "images": true; gemini models only).
 $script:ImageMaxCount = 4

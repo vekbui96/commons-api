@@ -136,6 +136,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runn
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\gemini-key.ps1 -Remove  # delete the key file
 ```
 
+Paste with a **right-click** (Ctrl+V types a control character at PowerShell 5.1's hidden prompt). The script
+trims whitespace, surrounding quotes and invisible characters (zero-width, BOM, NBSP), then accepts any printable
+ASCII with no spaces, 20 to 256 characters (legacy `AIza…` keys and the newer `AQ.…` ones); `-Check` against Google
+decides whether the key really works. A rejected paste reports only its length and what was wrong, never the key.
+
 The key is read with `Read-Host -AsSecureString` (never an argument, so it stays out of the shell history),
 encrypted with DPAPI and written to `keyFile` with a protected ACL: Ve, SYSTEM and Administrators only, owner Ve.
 DPAPI scope is **LocalMachine** (plus a fixed entropy string), not CurrentUser: the runner's tasks log on with
