@@ -935,16 +935,18 @@ every route. Success bodies are `{ "ok": true, ... }`; errors `{ "ok": false, "e
 }
 // inboxStatus
 {
-  "state": "submitted",                   // submitted | picked-up | planned | done | rejected
+  "state": "submitted",                   // submitted | picked-up | planned | done | rejected | failed
   "updatedAt": "…",                       // the loop's, or submittedAt
   "refs": ["vekbui96/ops-hub#12"],        // plan issues the loop recorded (owner/repo#n), may be []
+  "reason": null,                         // "needs-ve" (with rejected / failed: Ve has to look) or null
+  "note": null,                           // the loop's short note (ids and counts only, <= 200 printable ASCII) or null
   "spool": "outbox"                       // outbox | processed | missing (where the batch folder is now)
 }
 // GET /inbox
 {
   "ok": true,
   "spoolReady": true,                     // false: submit answers 503 spool_not_ready
-  "counts": { "draft": 0, "submitted": 1, "picked-up": 0, "planned": 0, "done": 0, "rejected": 0 },
+  "counts": { "draft": 0, "submitted": 1, "picked-up": 0, "planned": 0, "done": 0, "rejected": 0, "failed": 0 },
   "batches": [{ "id", "kind", "submittedAt", "itemCount", "proposal"?, "inbox": inboxStatus }]
   // 50 newest submitted; counts cover these. "proposal" only for app-proposal: { "name", "visibility" }
 }
@@ -1055,8 +1057,11 @@ no `NT SERVICE\commons-public`).
   }
   ```
 
-  `state`: `picked-up` (the loop has read the batch), `planned` (plans filed), `done`, or
-  `rejected`. `refs` (optional, up to 20, `owner/repo#n`) carries no feedback text. A file that
+  `state`: `picked-up` (the loop has read the batch), `planned` (plans filed), `done`,
+  `rejected` (handled, nothing planned), or `failed` (the loop gave up on it, e.g. planning kept
+  failing). Optional `reason` (`needs-ve`: Ve has to look) and `note` (a short line, ids and
+  counts only, up to 200 printable ASCII characters) come with `rejected` and `failed`; an unknown
+  reason or a bad note is dropped, the rest of the file still counts. `refs` (optional, up to 20, `owner/repo#n`) carries no feedback text. A file that
   is missing, over 16 KB, invalid, or names another batch is ignored (the batch shows
   `submitted`). The loop may move a handled batch folder to `processed\<batchId>\`; the inbox
   keeps tracking it (`spool: "processed"`).

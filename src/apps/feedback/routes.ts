@@ -130,6 +130,8 @@ export function createFeedbackRouter(deps: FeedbackDeps): {
       state,
       updatedAt: loop?.updatedAt ?? b.submittedAt,
       refs: loop?.refs ?? [],
+      reason: loop?.reason ?? null,
+      note: loop?.note ?? null,
       spool: files.location(b.id),
     };
   };
@@ -329,6 +331,7 @@ export function createFeedbackRouter(deps: FeedbackDeps): {
         planned: 0,
         done: 0,
         rejected: 0,
+        failed: 0,
       };
       for (const b of submitted) if (b.inbox) counts[b.inbox.state]++;
       return {
