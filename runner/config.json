@@ -1,5 +1,5 @@
 {
-  "_readme": "Ve's file: the AI runner's limits. Installed to D:\\services\\resume-ai\\bin\\config.json; commons-api reads dailyCap and models from the installed copy. dailyCap, timeoutMinutes, maxTurns, maxBudgetUsd, effort and models are the resume types' limits (a type's own type.json overrides them for that type). globalDailyUsd is the notional daily ceiling over every type and provider; background types stop at backgroundShare of it. providers: each model family a type may name (claude, codex, ollama), whether it is on and its own daily run cap (dailyRuns, 0 = none); the plan budget gates claude only. Edit here and reinstall with install-runner.ps1 -BinOnly.",
+  "_readme": "Ve's file: the AI runner's limits. Installed to D:\\services\\resume-ai\\bin\\config.json; commons-api reads dailyCap and models from the installed copy. dailyCap, timeoutMinutes, maxTurns, maxBudgetUsd, effort and models are the resume types' limits (a type's own type.json overrides them for that type). globalDailyUsd is the notional daily ceiling over every type and provider; background types stop at backgroundShare of it. providers: each model family a type may name (claude, codex, gemini, ollama), whether it is on and its own daily run cap (dailyRuns, 0 = none); the plan budget gates claude only. Edit here and reinstall with install-runner.ps1 -BinOnly.",
   "dailyCap": 10,
   "timeoutMinutes": 3,
   "maxTurns": 3,
@@ -11,7 +11,7 @@
   "globalDailyUsd": 15,
   "backgroundShare": 0.7,
   "providers": {
-    "_readme": "codex = the Codex CLI on Ve's ChatGPT sign-in (exe: the native codex.exe, not the npm .cmd/.ps1 shim; empty = the npm global install under %USERPROFILE%; home: CODEX_HOME, default %USERPROFILE%\\.codex). On since plan step 2 (2026-12-04): only types that name a codex: model use it, and a private type only while Ve allows codex in policy\\private-data.json (private Commons: resume tailor, AI privacy). Each codex run carries ~16k input tokens of codex's own overhead. ollama = /api/chat at baseUrl (loopback, LAN, tailnet IP or *.ts.net only; no default host); off until plan step 3. Plan: D:\\projects\\plans\\2026-12-04-multi-provider-ai",
+    "_readme": "codex = the Codex CLI on Ve's ChatGPT sign-in (exe: the native codex.exe, not the npm .cmd/.ps1 shim; empty = the npm global install under %USERPROFILE%; home: CODEX_HOME, default %USERPROFILE%\\.codex). On since plan step 2 (2026-12-04): only types that name a codex: model use it, and a private type only while Ve allows codex in policy\\private-data.json (private Commons: resume tailor, AI privacy). Each codex run carries ~16k input tokens of codex's own overhead. gemini = the Gemini CLI on Ve's Google sign-in (Login with Google, no API key; exe: node.exe, empty = %ProgramFiles%\\nodejs\\node.exe; script: gemini.js, empty = the npm global install under %USERPROFILE%; home: the runner's GEMINI_CLI_HOME holding the sign-in, empty = %USERPROFILE%\\.gemini-runner). Any public type may name gemini:<model>; private types never reach it (no switch). Off until Ve signs in and gemini-signin.ps1 -Check passes. ollama = /api/chat at baseUrl (loopback, LAN, tailnet IP or *.ts.net only; no default host); off until plan step 3. Plan: D:\\projects\\plans\\2026-12-04-multi-provider-ai",
     "claude": { "enabled": true, "dailyRuns": 0 },
     "codex": {
       "enabled": true,
@@ -20,6 +20,14 @@
       "home": "",
       "defaultModel": "gpt-6.2-sol",
       "effort": "low"
+    },
+    "gemini": {
+      "enabled": false,
+      "dailyRuns": 20,
+      "exe": "",
+      "script": "",
+      "home": "",
+      "defaultModel": "gemini-2.5-flash"
     },
     "ollama": { "enabled": false, "dailyRuns": 50, "baseUrl": "", "numCtx": 8192, "keepAlive": "5m" }
   }

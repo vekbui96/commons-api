@@ -1,0 +1,23 @@
+{
+  "_readme": "The background lane's gemini self-test (install-runner.ps1 -SelfTest, skipped while providers.gemini.enabled is false): the Gemini CLI under the reduced token on Ve's Google sign-in, every tool denied. Fake data, the gemini default model, one tiny answer.",
+  "callers": ["selftest"],
+  "priority": "low",
+  "lane": "background",
+  "models": {
+    "normal": "gemini:@default",
+    "no-opus": "gemini:@default",
+    "unknown": "gemini:@default",
+    "hold": "gemini:@default"
+  },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 2,
+  "maxBudgetUsd": 0.05,
+  "dailyCap": 6,
+  "capGroup": "runner.pinggemini",
+  "tools": [],
+  "sensitivity": "public",
+  "input": [{ "name": "word", "maxChars": 100, "required": true }],
+  "requiredKeys": ["reply"],
+  "nonEmptyKeys": []
+}

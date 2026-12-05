@@ -1,0 +1,26 @@
+{
+  "_readme": "A generic, public task for Gemini that any Commons app or the hub can queue (README, 'How another app hands a job to Gemini'). Gemini only, no fallback: a caller always knows which provider saw its text, and nothing spills onto the Claude plan. Until providers.gemini.enabled is true every run ends provider_off. Never send private data: the type is public, so nothing gates it. No tools.",
+  "callers": ["commons", "hub"],
+  "priority": "normal",
+  "lane": "background",
+  "models": {
+    "normal": "gemini:@default",
+    "no-opus": "gemini:@default",
+    "unknown": "gemini:@default",
+    "hold": "gemini:@default"
+  },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 5,
+  "maxBudgetUsd": 0.1,
+  "dailyCap": 50,
+  "capGroup": "gemini.task",
+  "tools": [],
+  "sensitivity": "public",
+  "input": [
+    { "name": "prompt", "maxChars": 20000, "required": true },
+    { "name": "context", "maxChars": 100000 }
+  ],
+  "requiredKeys": ["text"],
+  "nonEmptyKeys": ["text"]
+}
