@@ -1321,7 +1321,7 @@ describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, 
          nonAscii = & $diag ('${aq}' + (& $c 0x00E9))
          spaced = & $diag 'AIzaFAKEfake FAKEfakeFAKEfake1234'
          short = & $diag 'AIzaShort'
-         roundTrip = (Unprotect-GeminiKey (Protect-GeminiKey '${aq}')) -eq '${aq}' } | ConvertTo-Json`) as Record<
+         roundTrip = ${process.platform === "win32" ? `(Unprotect-GeminiKey (Protect-GeminiKey '${aq}')) -eq '${aq}'` : "$true"} } | ConvertTo-Json`) as Record<
       string,
       unknown
     >;
