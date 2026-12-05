@@ -12,7 +12,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { BATCH_ID, LOOP_STATES, type LoopState, type ScreenshotMeta } from "./model";
+import {
+  BATCH_ID,
+  LOOP_STATES,
+  type BatchKind,
+  type LoopState,
+  type Proposal,
+  type ScreenshotMeta,
+} from "./model";
 import type { Batch, Item } from "./store";
 
 export const DEFAULT_SPOOL_DIR = "D:\\services\\commons-feedback";
@@ -30,19 +37,26 @@ export class SpoolError extends Error {
   }
 }
 
-/** One batch as the loop reads it (`batch.json`). */
+/**
+ * One batch as the loop reads it (`batch.json`). `kind` names the file type (unchanged since schema 1,
+ * readers check it); what the batch is goes in `batchKind` (absent in older files = "feedback").
+ */
 export interface BatchFile {
   schema: 1;
   kind: "commons-feedback-batch";
+  batchKind: BatchKind;
   batchId: string;
   createdAt: string;
   submittedAt: string;
+  /** app-proposal only: the complete proposal. */
+  proposal?: Proposal;
   itemCount: number;
   items: {
     id: string;
     position: number;
     note: string;
-    area: { app: string; part: string | null };
+    /** null for a sketch in an app-proposal batch. */
+    area: { app: string; part: string | null } | null;
     route: string;
     viewport: string;
     screenshot: { file: string; bytes: number; width: number; height: number; sha256: string } | null;
@@ -58,19 +72,26 @@ export interface LoopStatus {
   refs: string[];
 }
 
-export function buildBatchFile(batch: Batch, items: Item[], submittedAt: string): BatchFile {
+export function buildBatchFile(
+  batch: Batch,
+  items: Item[],
+  submittedAt: string,
+  proposal: Proposal | null = null,
+): BatchFile {
   return {
     schema: BATCH_SCHEMA,
     kind: "commons-feedback-batch",
+    batchKind: batch.kind,
     batchId: batch.id,
     createdAt: batch.createdAt,
     submittedAt,
+    ...(batch.kind === "app-proposal" && proposal ? { proposal } : {}),
     itemCount: items.length,
     items: items.map((i) => ({
       id: i.id,
       position: i.position,
       note: i.note,
-      area: { app: i.area.app, part: i.area.part },
+      area: i.area ? { app: i.area.app, part: i.area.part } : null,
       route: i.route,
       viewport: i.viewport,
       screenshot: i.screenshot ? { file: `${i.id}.png`, ...i.screenshot } : null,

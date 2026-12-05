@@ -34,7 +34,8 @@ export interface Area {
 }
 export interface ItemFields {
   note: string;
-  area: Area;
+  /** Null only for a sketch in an app-proposal batch. */
+  area: Area | null;
   route: string;
   viewport: Viewport;
 }
@@ -65,15 +66,17 @@ export function cleanText(text: string): string {
 
 const bad = (field: string, error = "invalid_field"): Parsed<never> => ({ ok: false, error, field });
 
-function parseNote(v: unknown): Parsed<string> {
+function parseNote(v: unknown, optional = false): Parsed<string> {
+  if (optional && (v === undefined || v === null)) return { ok: true, value: "" };
   if (typeof v !== "string") return bad("note");
   const note = cleanText(v).trim();
-  if (!note) return bad("note", "required");
+  if (!note && !optional) return bad("note", "required");
   if (note.length > LIMITS.note) return bad("note", "too_long");
   return { ok: true, value: note };
 }
 
-function parseArea(v: unknown): Parsed<Area> {
+function parseArea(v: unknown, optional = false): Parsed<Area | null> {
+  if (optional && (v === undefined || v === null)) return { ok: true, value: null };
   if (typeof v !== "object" || v === null || Array.isArray(v)) return bad("area");
   const o = v as Record<string, unknown>;
   if (Object.keys(o).some((k) => k !== "app" && k !== "part")) return bad("area");
@@ -112,13 +115,17 @@ function asObject(body: unknown): Record<string, unknown> | null {
   return o;
 }
 
-/** A new item: every field required. */
-export function parseItemCreate(body: unknown): Parsed<ItemFields> {
+/**
+ * A new item: every field required in a feedback batch. In an app-proposal batch an item is a
+ * sketch: `note` may be empty or missing (stored as "") and `area` may be null or missing.
+ */
+export function parseItemCreate(body: unknown, kind: BatchKind = "feedback"): Parsed<ItemFields> {
   const o = asObject(body);
   if (!o) return { ok: false, error: "invalid_body" };
-  const note = parseNote(o.note);
+  const sketch = kind === "app-proposal";
+  const note = parseNote(o.note, sketch);
   if (!note.ok) return note;
-  const area = parseArea(o.area);
+  const area = parseArea(o.area, sketch);
   if (!area.ok) return area;
   const route = parseRoute(o.route);
   if (!route.ok) return route;
@@ -131,17 +138,18 @@ export function parseItemCreate(body: unknown): Parsed<ItemFields> {
 }
 
 /** An item update: any subset of the fields, at least one. */
-export function parseItemPatch(body: unknown): Parsed<Partial<ItemFields>> {
+export function parseItemPatch(body: unknown, kind: BatchKind = "feedback"): Parsed<Partial<ItemFields>> {
   const o = asObject(body);
   if (!o || Object.keys(o).length === 0) return { ok: false, error: "invalid_body" };
+  const sketch = kind === "app-proposal";
   const out: Partial<ItemFields> = {};
   if (o.note !== undefined) {
-    const p = parseNote(o.note);
+    const p = parseNote(o.note, sketch);
     if (!p.ok) return p;
     out.note = p.value;
   }
   if (o.area !== undefined) {
-    const p = parseArea(o.area);
+    const p = parseArea(o.area, sketch);
     if (!p.ok) return p;
     out.area = p.value;
   }
@@ -173,6 +181,129 @@ export function inspectPng(buf: Buffer): Parsed<{ width: number; height: number 
   if (width < 1 || height < 1 || width > LIMITS.screenshotSide || height > LIMITS.screenshotSide)
     return { ok: false, error: "bad_dimensions" };
   return { ok: true, value: { width, height } };
+}
+
+// ---------------------------------------------------------------- app proposals
+
+/** What a batch is: live feedback on existing apps, or a proposal for a new app. */
+export const BATCH_KINDS = ["feedback", "app-proposal"] as const;
+export type BatchKind = (typeof BATCH_KINDS)[number];
+
+export const PROPOSAL_LIMITS = {
+  name: 60,
+  summary: 1000,
+  mustHaves: 10,
+  mustHave: 200,
+} as const;
+export const VISIBILITIES = ["private", "public"] as const;
+export const AUDIENCES = ["me", "recruiters", "anyone"] as const;
+export type Visibility = (typeof VISIBILITIES)[number];
+export type Audience = (typeof AUDIENCES)[number];
+
+/** A complete proposal (what submit requires). */
+export interface Proposal {
+  visibility: Visibility;
+  name: string;
+  summary: string;
+  audience: Audience;
+  mustHaves: string[];
+}
+/** A draft's proposal: every field may still be missing. */
+export type ProposalDraft = Partial<Proposal>;
+
+const PROPOSAL_FIELDS = ["visibility", "name", "summary", "audience", "mustHaves"] as const;
+
+/**
+ * Parses a proposal sent with POST /batches or PATCH /batches/:id. Fields that are present are
+ * validated; missing ones (and empty strings) stay missing, so a draft can be saved half-filled.
+ */
+export function parseProposalDraft(v: unknown): Parsed<ProposalDraft> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return bad("proposal");
+  const o = v as Record<string, unknown>;
+  if (Object.keys(o).some((k) => !(PROPOSAL_FIELDS as readonly string[]).includes(k))) return bad("proposal");
+  const out: ProposalDraft = {};
+  if (o.visibility !== undefined && o.visibility !== null) {
+    if (typeof o.visibility !== "string" || !(VISIBILITIES as readonly string[]).includes(o.visibility))
+      return bad("proposal.visibility");
+    out.visibility = o.visibility as Visibility;
+  }
+  if (o.audience !== undefined && o.audience !== null) {
+    if (typeof o.audience !== "string" || !(AUDIENCES as readonly string[]).includes(o.audience))
+      return bad("proposal.audience");
+    out.audience = o.audience as Audience;
+  }
+  if (o.name !== undefined && o.name !== null) {
+    if (typeof o.name !== "string") return bad("proposal.name");
+    const name = cleanText(o.name).replace(/\s+/g, " ").trim();
+    if (name.length > PROPOSAL_LIMITS.name) return bad("proposal.name", "too_long");
+    if (name) out.name = name;
+  }
+  if (o.summary !== undefined && o.summary !== null) {
+    if (typeof o.summary !== "string") return bad("proposal.summary");
+    const summary = cleanText(o.summary).trim();
+    if (summary.length > PROPOSAL_LIMITS.summary) return bad("proposal.summary", "too_long");
+    if (summary) out.summary = summary;
+  }
+  if (o.mustHaves !== undefined && o.mustHaves !== null) {
+    if (!Array.isArray(o.mustHaves)) return bad("proposal.mustHaves");
+    const list: string[] = [];
+    for (const m of o.mustHaves as unknown[]) {
+      if (typeof m !== "string") return bad("proposal.mustHaves");
+      const s = cleanText(m).replace(/\s+/g, " ").trim();
+      if (s.length > PROPOSAL_LIMITS.mustHave) return bad("proposal.mustHaves", "too_long");
+      if (s) list.push(s);
+    }
+    if (list.length > PROPOSAL_LIMITS.mustHaves) return bad("proposal.mustHaves", "too_many");
+    out.mustHaves = list;
+  }
+  return { ok: true, value: out };
+}
+
+/** Submit check: a proposal with every required field. The error names the first missing field. */
+export function completeProposal(p: ProposalDraft | null): Parsed<Proposal> {
+  if (!p) return { ok: false, error: "proposal_incomplete", field: "proposal" };
+  for (const f of ["visibility", "name", "summary", "audience"] as const)
+    if (p[f] === undefined) return { ok: false, error: "proposal_incomplete", field: `proposal.${f}` };
+  return {
+    ok: true,
+    value: {
+      visibility: p.visibility!,
+      name: p.name!,
+      summary: p.summary!,
+      audience: p.audience!,
+      mustHaves: p.mustHaves ?? [],
+    },
+  };
+}
+
+/** Body of POST /batches: `{}` (a feedback batch), or `{ kind, proposal? }`. */
+export function parseBatchCreate(body: unknown): Parsed<{ kind: BatchKind; proposal: ProposalDraft | null }> {
+  if (typeof body !== "object" || body === null || Array.isArray(body))
+    return { ok: false, error: "invalid_body" };
+  const o = body as Record<string, unknown>;
+  if (Object.keys(o).some((k) => k !== "kind" && k !== "proposal"))
+    return { ok: false, error: "invalid_body" };
+  let kind: BatchKind = "feedback";
+  if (o.kind !== undefined) {
+    if (typeof o.kind !== "string" || !(BATCH_KINDS as readonly string[]).includes(o.kind))
+      return bad("kind");
+    kind = o.kind as BatchKind;
+  }
+  if (o.proposal === undefined || o.proposal === null) return { ok: true, value: { kind, proposal: null } };
+  if (kind !== "app-proposal") return bad("proposal");
+  const p = parseProposalDraft(o.proposal);
+  if (!p.ok) return p;
+  return { ok: true, value: { kind, proposal: p.value } };
+}
+
+/** Body of PATCH /batches/:id (app proposals only): `{ proposal }`, which replaces the whole proposal. */
+export function parseBatchPatch(body: unknown): Parsed<ProposalDraft> {
+  if (typeof body !== "object" || body === null || Array.isArray(body))
+    return { ok: false, error: "invalid_body" };
+  const o = body as Record<string, unknown>;
+  const keys = Object.keys(o);
+  if (keys.length !== 1 || keys[0] !== "proposal") return { ok: false, error: "invalid_body" };
+  return parseProposalDraft(o.proposal);
 }
 
 /** States the loop may record for a submitted batch (status file, see spool.ts). */
