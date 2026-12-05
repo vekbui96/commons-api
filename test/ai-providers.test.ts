@@ -183,7 +183,7 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
     });
   });
 
-  it("checks the providers block: the shipped config is valid with codex on and ollama off; ollama hosts are loopback, LAN or tailnet only", () => {
+  it("checks the providers block: the shipped config is valid with codex and gemini on and ollama off; ollama hosts are loopback, LAN or tailnet only", () => {
     const cfg = (providers: object) => q(JSON.stringify({ providers }));
     const out = ps(`
       $shipped = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
@@ -207,7 +207,7 @@ describe.skipIf(!available)("runner/providers.ps1 specs and config", { timeout: 
       unknown
     >;
     expect(out.shipped).toBe(0);
-    expect(out.on).toEqual([true, true, false, false]);
+    expect(out.on).toEqual([true, true, true, false]);
     expect(out.urls).toEqual(["ok", "ok", "ok", "ok", "ok", "ok", "no", "no", "no", "no", "no", "no", "no"]);
     expect(out.enabledNoUrl).toEqual(["providers.ollama.baseUrl is not set"]);
     expect(String(out.badUrlOff)).toContain("not an IP on loopback, LAN or tailnet");
@@ -1104,7 +1104,7 @@ describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, 
     expect(out.def).toEqual(["gemini|gemini-3.5-flash-lite"]);
   });
 
-  it("checks the gemini config block: off, a free-tier default, an absolute key file, no CLI leftovers", () => {
+  it("checks the gemini config block: on, a free-tier default, an absolute key file, no CLI leftovers", () => {
     const cfg = (providers: object) => q(JSON.stringify({ providers }));
     const out = ps(`
       $shipped = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
@@ -1118,7 +1118,7 @@ describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, 
       string,
       unknown
     >;
-    expect(out).toMatchObject({ enabled: false, model: "gemini-3.5-flash-lite", cap: 20, problems: 0 });
+    expect(out).toMatchObject({ enabled: true, model: "gemini-3.5-flash-lite", cap: 20, problems: 0 });
     expect(String(out.rel)).toContain("providers.gemini.keyFile must be an absolute path");
     expect(String(out.cli)).toContain("providers.gemini.home belongs to the retired Gemini CLI adapter");
     expect(String(out.model2)).toContain("providers.gemini.defaultModel must be one of");

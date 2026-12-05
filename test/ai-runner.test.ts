@@ -545,3 +545,54 @@ describe.skipIf(process.platform !== "win32")(
     });
   },
 );
+
+// A self-test run id that misses RunIdPattern never runs: run-job drops the file and the check sees
+// "no result" (gemini-key.ps1 -Check made r_gemcheck + 2 chars until 2026-12-05). Every generator in
+// runner\*.ps1 is run here and its ids checked against the pattern lib.ps1 enforces.
+describe.skipIf(!available)("runner self-test run ids", () => {
+  const RUNNER = path.join(ROOT, "runner");
+  it("knows every run-id prefix the runner scripts build ids from", () => {
+    const prefixes = new Set<string>();
+    for (const f of readdirSync(RUNNER).filter((n) => n.endsWith(".ps1"))) {
+      const text = readFileSync(path.join(RUNNER, f), "utf8");
+      for (const m of text.matchAll(/["']r_([a-z0-9]*)(?=\$|["']\s*\+)/g)) prefixes.add(`${f}:${m[1]}`);
+    }
+    // A new generator: add it to the next test, then here.
+    expect([...prefixes].sort()).toEqual(["gemini-key.ps1:gemcheck", "install-runner.ps1:st"]);
+  });
+
+  it("makes ids that match RunIdPattern (gemini-key.ps1 -Check, install-runner.ps1 -SelfTest)", () => {
+    const out = ps(`
+      $L = 'System.Management.Automation.Language'
+      function Get-Ast($f) { [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$null) }
+      $gk = Get-Ast ${q(path.join(RUNNER, "gemini-key.ps1"))}
+      $gen = $gk.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($a.Left)" -eq '$id' }, $true)
+      $geminiId = & ([scriptblock]::Create($gen.Right.Extent.Text))
+      $ir = Get-Ast ${q(path.join(RUNNER, "install-runner.ps1"))}
+      $fn = $ir.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'New-SelfTestId' }, $true)
+      . ([scriptblock]::Create($fn.Extent.Text))
+      $ids = @(1..100 | ForEach-Object { & $geminiId }) + @(1..100 | ForEach-Object { "r_st$(New-SelfTestId)" })
+      @{ n = $ids.Count; bad = @($ids | Where-Object { $_ -notmatch $RunIdPattern } | Select-Object -First 3) } | ConvertTo-Json -Depth 3`) as {
+      n: number;
+      bad: string[] | string;
+    };
+    expect(out.n).toBe(200);
+    expect(out.bad).toEqual([]);
+  });
+});
+
+describe.skipIf(process.platform !== "win32")(
+  "runner/run-job.ps1 malformed run files",
+  { timeout: 90_000 },
+  () => {
+    it("drops a run file whose name is not a run id, and logs it", () => {
+      const r = runnerRoot();
+      hubJob(r.root, "r_gemcheckab", "hub.score");
+      runLane(r, "background");
+      expect(existsSync(path.join(r.root, "queue", "hub", "r_gemcheckab.json"))).toBe(false);
+      expect(existsSync(path.join(r.root, "out", "hub", "r_gemcheckab.json"))).toBe(false);
+      const log = readFileSync(path.join(r.root, "logs", "runner.log"), "utf8");
+      expect(log).toContain("run file r_gemcheckab.json dropped: name is not a run id");
+    });
+  },
+);

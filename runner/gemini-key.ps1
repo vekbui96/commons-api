@@ -71,7 +71,7 @@ if ($Check) {
         $c.providers.gemini | Add-Member -NotePropertyName keyFile -NotePropertyValue $keyPath -Force
         $c.graceSeconds = 0
         [IO.File]::WriteAllText("$root2\config.json", (ConvertTo-Json -InputObject $c -Depth 10), (New-Object Text.UTF8Encoding $false))
-        $id = { 'r_gemcheck' + (-join (1..2 | ForEach-Object { 'abcdefghijklmnopqrstuvwxyz0123456789'[(Get-Random -Maximum 36)] })) }
+        $id = { 'r_gemcheck' + (-join (1..4 | ForEach-Object { 'abcdefghijklmnopqrstuvwxyz0123456789'[(Get-Random -Maximum 36)] })) }
         $textId = & $id; $imageId = & $id
         while ($imageId -eq $textId) { $imageId = & $id }
         $jobs = @(
