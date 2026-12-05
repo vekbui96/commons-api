@@ -1071,6 +1071,212 @@ no `NT SERVICE\commons-public`).
 logs or the public gateway (`commons-public` serves none of this). Logs and the audit table
 (`feedback_events`) hold ids, actions, counts and sizes only, with the request id.
 
+### `3d-studio`: 3D studio (owner only, private site only)
+
+Ve's 3D model workflow, phase 1 (printing; Creality, so STL and 3MF). Ve adds a description and/or
+pictures (a hand sketch with the specs written on it, a photo, a screenshot); Gemini reads them into a
+**spec checklist**; Ve confirms or edits it; codex writes an **OpenSCAD script** whose key measurements are
+named parameters; the server renders it (sandboxed OpenSCAD CLI: STL, 3MF, 4 previews); Gemini compares the
+previews with the picture and the checklist and sends up to 2 automatic fix rounds back to codex. Sliders
+re-render a version with new parameter values, **with no AI**. Plan:
+`D:\projects\plans\2026-12-05-3d-studio\README.md`. **Private build only.**
+
+All under `/api/apps/3d-studio/`. Same rules as `resume-tailor` and `feedback`: every answer has
+`Cache-Control: no-store`; identity, Origin and CSRF errors come first; writes need `X-Commons-Token`;
+**a present `Origin` must be the private origin** (loopback outside production), so the Pages origin gets
+`403 { "ok": false, "error": "origin_not_allowed" }` on every route. JSON success bodies are
+`{ "ok": true, ... }`; errors `{ "ok": false, "error", "field"?, "max"?, "statement"? }`. File routes
+(images, STL, 3MF, PNG) answer the raw bytes on success and the JSON error otherwise.
+
+**Endpoints**
+
+| Method + path                              | Body                                       | Success                                                                     |
+| ------------------------------------------ | ------------------------------------------ | --------------------------------------------------------------------------- |
+| `GET /status`                              |                                            | `200` status (below)                                                        |
+| `GET /projects`                            |                                            | `200 { projects: [projectSummary], limits }` (200 newest by `updatedAt`)    |
+| `POST /projects`                           | `{ name, description? }`                   | `201 { project }` (state `draft`)                                           |
+| `GET /projects/:id`                        |                                            | `200 { project }`                                                           |
+| `PATCH /projects/:id`                      | any of `name, description`                 | `200 { project }`                                                           |
+| `DELETE /projects/:id`                     |                                            | `200 {}` (versions, renders, uploads, presets and their files gone)         |
+| `POST /projects/:id/uploads`               | the raw image (see below)                  | `201 { upload, project }` (metadata stripped; max 3 per project)            |
+| `GET /projects/:id/uploads/:uploadId`      |                                            | `200` the image (its own type)                                              |
+| `DELETE /projects/:id/uploads/:uploadId`   |                                            | `200 { project }` (not while `reading`/`modelling`/`reviewing`: `409 busy`) |
+| `POST /projects/:id/read`                  | none                                       | `202 { project }` (queues `studio.spec`; state `reading`)                   |
+| `PUT /projects/:id/spec`                   | `{ spec }` (checklist, below)              | `200 { project }` (Ve's edits; `spec.confirmed` back to false)              |
+| `POST /projects/:id/generate`              | `{ spec? }`                                | `202 { project }` (confirms the spec, queues `studio.cad`; `modelling`)     |
+| `POST /projects/:id/refine`                | `{ versionId, note }`                      | `202 { project }` (codex changes that version as the note asks)             |
+| `POST /projects/:id/versions`              | `{ script }`                               | `201 { version, project }` (hand-written script; rendered, no AI)           |
+| `POST /projects/:id/cancel`                | none                                       | `200 { project }` (stops the AI step; renders already queued still run)     |
+| `POST /projects/:id/retry`                 | none                                       | `202 { project }` (a `failed` project: queues the step that failed)         |
+| `POST /projects/:id/presets`               | `{ name, values }`                         | `201 { preset, project }`                                                   |
+| `DELETE /presets/:presetId`                |                                            | `200 { project }`                                                           |
+| `GET /versions/:versionId`                 |                                            | `200 { version }`                                                           |
+| `POST /versions/:versionId/render`         | `{ values }`                               | `202 { version, render }`, or `200` when cached and ready                   |
+| `POST /versions/:versionId/current`        | none                                       | `200 { project }` (the version the project opens on)                        |
+| `GET /renders/:renderId`                   |                                            | `200 { render }`                                                            |
+| `GET /renders/:renderId/model.stl`         |                                            | `200` binary STL, `Content-Disposition: attachment; filename="…"`           |
+| `GET /renders/:renderId/model.3mf`         |                                            | `200` 3MF, `Content-Disposition: attachment; filename="…"`                  |
+| `GET /renders/:renderId/preview/:view.png` | `view`: `iso` `front` `side` `top` `sheet` | `200` PNG (`sheet` = the 4 views in a 2x2 grid)                             |
+
+Uploads: the raw bytes as the body with `Content-Type` `image/png`, `image/jpeg` or `image/webp`, at most
+3 MB and 8192 px a side. Errors: another type `415 image_required`; too big `413 upload_too_large`;
+bytes that are not that type `400 invalid_image`; a fourth upload `409 too_many_uploads`.
+
+Download names: `<project-slug>-v<n>[-<values-hash6>].stl|3mf` (slug: the name lowercased, `a-z0-9` and
+`-`, at most 40; `model` when empty; the hash only when the values differ from the script's defaults).
+
+**Shapes**
+
+```jsonc
+// project (GET /projects/:id and every write that answers { project })
+{
+  "id": "stp_0123456789abcdef",               // stp_ + 16 hex
+  "name": "Shelf bracket",                    // 1-120 chars
+  "description": "…",                         // 0-4000 chars (what to make, sizes in words)
+  "state": "draft",                           // draft | reading | spec_ready | modelling | rendering | reviewing | ready | failed
+  "step": null,                               // while an AI step or the pipeline's render waits or runs, else null:
+  //   { "kind": "spec" | "cad" | "render" | "review", "round": 0, "queuedAt": "…", "startedAt": "…" | null,
+  //     "waitReason": null | "daily_cap" | "budget_hold" | "runner_busy" | "runner_unavailable" | "runner_not_installed" | "renderer_not_installed" }
+  "error": null,                              // when failed: a code (below)
+  "uploads": [upload],                        // 0-3, oldest first
+  "spec": null,                               // the checklist once read or written (below)
+  "currentVersionId": null,                   // "stv_…": the version the UI opens on (newest finished AI version by default)
+  "versions": [versionSummary],               // oldest first
+  "presets": [preset],
+  "createdAt": "…", "updatedAt": "…"
+}
+// projectSummary (GET /projects)
+{ "id", "name", "state", "error", "currentVersionId", "versionCount", "previewRenderId": "str_…" | null, "createdAt", "updatedAt" }
+// upload
+{ "id": "stu_0123456789abcdef", "mimeType": "image/png", "bytes": 123456, "width": 1200, "height": 900, "sha256": "…", "createdAt": "…" }
+// spec (the checklist)
+{
+  "summary": "A wall bracket for a 20 mm shelf",   // <= 1000
+  "parts": [{ "name": "base plate", "notes": "" }],    // <= 30; name 1-120, notes <= 500
+  "features": [{ "name": "two countersunk screw holes", "notes": "" }],   // <= 50; same limits
+  "measurements": [
+    {
+      "id": "m1",                             // m1, m2, … (server-assigned, kept across edits; new rows may omit it)
+      "label": "Shelf thickness",             // 1-120
+      "value": 20,                            // number, or null when missing
+      "unit": "mm",                           // mm | cm | in | deg | count
+      "source": "from-sketch",                // from-sketch (written on the picture) | estimated | missing | from-user (Ve typed it)
+      "part": "base plate",                   // or null
+      "notes": ""                             // <= 300
+    }
+  ],                                          // <= 60
+  "questions": ["Is the bracket for the left or the right side?"],   // <= 10, each <= 300 (the reader's open questions)
+  "confirmed": false,                         // true once POST /generate accepted it
+  "source": "ai",                             // ai (studio.spec wrote it, maybe edited since) | user (written by hand)
+  "updatedAt": "…"
+}
+// versionSummary
+{ "id": "stv_0123456789abcdef", "n": 1, "origin": "ai", "round": 0, "renderStatus": "ready", "reviewVerdict": "fix", "previewRenderId": "str_…" | null, "createdAt": "…" }
+// version (GET /versions/:id, POST /render)
+{
+  "id": "stv_…", "projectId": "stp_…", "n": 1,           // n: 1-based, per project
+  "origin": "ai",                             // ai (from the checklist) | fix (an automatic review round) | refine (Ve's note) | manual (POST /versions)
+  "round": 0,                                 // 0, then 1-2 for automatic fix rounds
+  "parentId": null,                           // the version a fix/refine started from
+  "note": null,                               // refine: Ve's note; fix: the review's fixes as text; else null
+  "script": "…",                              // the OpenSCAD script (<= 100000 chars)
+  "params": [param],                          // parsed from the script (below)
+  "values": { "width": 40 },                  // the values of the latest render (defaults at first)
+  "render": render | null,                    // the latest render of this version
+  "review": null,                             // { "status": "pending" | "pass" | "fix" | "skipped" | "failed", "fixes": [{ "issue", "fix" }], "notes": "…", "model": "…" | null }
+  "model": "codex:gpt-6.2-sol",               // who wrote the script: a runner model, or null for manual
+  "notes": "…",                               // the modeller's short notes (<= 2000), or ""
+  "createdAt": "…"
+}
+// param (one top-level assignment with a literal value, OpenSCAD Customizer style)
+{
+  "name": "width",                            // [A-Za-z_][A-Za-z0-9_]*, never $-variables
+  "type": "number",                           // number | boolean | string | choice
+  "default": 40,                              // the literal in the script
+  "min": 10, "max": 120, "step": 1,           // from "// [10:1:120]" or "// [10:120]"; null when absent
+  "unit": "mm",                               // mm | cm | in | deg, from the range comment's tail or the label "(mm)"; or null
+  "label": "Overall width",                   // the comment line right above the assignment, or null
+  "group": "Size",                            // the last "/* [Size] */" above it, or null
+  "options": null                             // choice: [{ "value": 10 | "a", "label": "Small" }]; else null
+}
+// render
+{
+  "id": "str_0123456789abcdef", "versionId": "stv_…",
+  "status": "queued",                         // queued | rendering | ready | failed
+  "error": null,                              // when failed: script_forbidden | openscad_error | empty_geometry | timeout | output_too_large | renderer_failed
+  "message": null,                            // when failed: OpenSCAD's first error lines (<= 500 printable chars), or null
+  "values": { "width": 40 },                  // every parameter's value used (defaults filled in)
+  "queuePosition": 1,                         // while queued: 1 = next; else null
+  "stats": null,                              // when ready: { "triangles", "bbox": { "min": [x,y,z], "max": [x,y,z], "size": [x,y,z] } (mm), "renderMs", "stlBytes", "threemfBytes" }
+  "files": null,                              // when ready: { "stl", "3mf", "previews": { "iso", "front", "side", "top", "sheet" } } paths under /api/apps/3d-studio/
+  "createdAt": "…", "finishedAt": null
+}
+// preset
+{ "id": "sts_0123456789abcdef", "name": "Thick shelf", "values": { "width": 60 }, "createdAt": "…" }
+// GET /status
+{
+  "ok": true,
+  "renderer": { "installed": true, "openscad": "2026.11.20", "queued": 0, "active": null },   // active: renderId or null
+  "runner": { "installed": true },
+  "ai": { "queued": 0, "active": null },     // active: { "projectId", "kind", "since" } or null
+  "today": { "spec": 0, "cad": 0, "review": 0 },   // runs started today (local day), per type
+  "limits": limits
+}
+```
+
+`limits`: `{ projects: 200, uploads: 3, uploadBytes: 3145728, uploadSide: 8192, description: 4000,
+name: 120, note: 2000, scriptChars: 100000, params: 60, versions: 100, presets: 30, presetName: 80,
+fixRounds: 2 }`.
+
+**The pipeline.**
+
+- `POST /read` needs a description or at least one upload (`409 nothing_to_read`). The `studio.spec`
+  result replaces `spec` (`confirmed: false`) and the state becomes `spec_ready`. Measurements written on a
+  sketch are `from-sketch` and win over estimates; `missing` always has `value: null`.
+- `PUT /spec` stores Ve's checklist. The server normalizes: a `null` value makes the source `missing`; a
+  value on a `missing` row makes it `from-user`. Allowed in `draft`, `spec_ready`, `ready` and `failed`
+  (else `409 busy`); the state becomes `spec_ready`.
+- `POST /generate` (body `{ spec }` stores it first, same rules) needs a spec whose every measurement has a
+  value (`409 spec_incomplete`, `field: "measurements.<id>"`) and at least one part or measurement. It
+  confirms the spec and queues `studio.cad` (round 0). Then: `modelling` (codex writes the script; a new
+  version, `origin: "ai"`) → `rendering` (that version with its defaults) → `reviewing` (`studio.review`
+  compares the previews with the uploads and the checklist) → `ready` on `pass`, or, while `round < 2`, a
+  `fix` version (`studio.cad` again with the fixes and the previous script) and around again. After round 2
+  the project is `ready` with the last review's fixes shown (`review.status: "fix"`).
+- A script that fails the guard or does not render (`openscad_error`, `empty_geometry`) counts as a fix
+  round too: the error goes back to codex (while `round < 2`), else the project fails with that error.
+- `POST /refine` starts the same loop from a finished version, with Ve's note (1-2000 chars) as the
+  first fix (`origin: "refine"`, round 0).
+- `POST /versions` (hand-written) renders only: no review; the project's state does not change.
+- Only one AI step per project at a time (`409 busy`); renders are queued, one at a time for the whole app.
+- Project errors: `invalid_output` (the model's answer did not fit), `script_forbidden`, `openscad_error`,
+  `empty_geometry`, `timeout`, `output_too_large`, `renderer_failed`, `provider_off`,
+  `provider_unavailable`, `provider_not_allowed`, `runner_failed`, `runner_lost`, `cancelled`.
+  `daily_cap` and `budget_hold` never fail a project: the step waits (`step.waitReason`).
+
+**Sliders.** `POST /versions/:id/render { values }`: `values` maps parameter names to values; missing names
+take the script's default. Each is checked against the version's `params`: unknown name `400
+unknown_param`, wrong type or outside `min`/`max` (or not one of `options`) `400 invalid_value`, with
+`field: "<name>"`. Renders are cached by script and values: an identical earlier render that is `ready`
+answers `200` at once (`render.status: "ready"`); otherwise a new render is queued (`202`). No AI runs. The
+version's `values` and `render` follow the newest request. Presets store `values` checked the same way
+against the project's current version (`400 invalid_value` / `unknown_param`).
+
+**Scripts** (from codex and from `POST /versions`, checked on the server before any render): at most
+100000 characters; **refused** (`400 script_forbidden`, `statement` names it) when, outside comments and
+strings, they use `include`, `use`, `import` (any form), `surface`, the `dxf_*` and `import_*` modules or
+functions, or a `file =` argument: no file access of any kind. Parameters are the top-level assignments of
+a literal (number, `true`/`false`, string); a `/* [Hidden] */` group hides the ones after it.
+
+**Polling.** While a project's `state` is `reading`, `modelling`, `rendering` or `reviewing`, or a render
+is `queued`/`rendering`, the UI polls `GET /projects/:id` (or `GET /renders/:id`) every 2 s.
+
+**Privacy and rules.** Uploads are stored under the API's data folder on server-pc
+(`D:\services\commons-api\data\3d-studio\`, private ACL), never in GitHub or logs. Their EXIF/XMP/text
+metadata (camera, GPS) is removed on upload. They go to **Gemini's free tier**, which may use them to
+improve its models: the UI tells Ve not to photograph people or personal items. Logs and the audit table
+hold ids, actions, counts and sizes only.
+
 ## Key-value storage
 
 - Each app gets a key-value store on the server, scoped to its id (JSON values).
