@@ -121,9 +121,16 @@ function Test-TypeDefinition {
     if ($script:Lanes -notcontains "$($t.lane)") { & $fail 'lane must be interactive or background' }
 
     $tools = @($t.tools | Where-Object { $null -ne $_ })
+    # "images": true lets run files carry images (gemini models only, public types only).
+    $images = $false
+    if (Test-HasProp $t 'images') {
+        if ($t.images -isnot [bool]) { & $fail 'images must be true or false' }
+        else { $images = $t.images }
+    }
+    if ($images -and "$($t.sensitivity)" -ne 'public') { & $fail 'a type with images must be public' }
     # A verdict's entry: a model, an ordered list of them, or null. 'provider:model' or a bare claude name.
     if ($null -eq $t.models -or $t.models -isnot [pscustomobject]) { & $fail 'models is missing' }
-    else { foreach ($x in @(Get-ModelsProblems -Models $t.models -Verdicts $script:Verdicts -HasTools ($tools.Count -gt 0))) { & $fail $x } }
+    else { foreach ($x in @(Get-ModelsProblems -Models $t.models -Verdicts $script:Verdicts -HasTools ($tools.Count -gt 0) -HasImages $images)) { & $fail $x } }
 
     if ((Test-HasProp $t 'effort') -and @('low', 'medium', 'high') -notcontains "$($t.effort)") { & $fail 'effort must be low, medium or high' }
     $num = { param($n, [double]$min, [double]$max, [bool]$int)
@@ -165,6 +172,7 @@ function Test-TypeDefinition {
     $t | Add-Member -NotePropertyName promptPath -NotePropertyValue $pm -Force
     $t | Add-Member -NotePropertyName schemaPath -NotePropertyValue $sc -Force
     $t | Add-Member -NotePropertyName toolList -NotePropertyValue ([string[]]$tools) -Force
+    $t | Add-Member -NotePropertyName acceptsImages -NotePropertyValue ([bool]$images) -Force
     return @{ Ok = $true; Problems = @(); Type = $t }
 }
 
@@ -233,22 +241,25 @@ function Test-RunFile {
 }
 
 # Any run file (v1 or v2) from one caller's queue folder. Returns @{ Ok; Reason; Run; Type }.
-# Run is normalized: version, runId, jobId, phase, type, idempotencyKey, input (declared fields only).
+# Run is normalized: version, runId, jobId, phase, type, idempotencyKey, input (declared fields only),
+# images (validated, v2 image types only; else empty). A run file may be up to MaxBytes long, or up to
+# $script:ImageRunFileMaxChars for a type with images.
 function ConvertTo-RunJob {
     param([string]$Text, [string]$Caller, [hashtable]$Types, [int]$MaxBytes = 400000)
     $bad = { param($why) return @{ Ok = $false; Reason = $why; Run = $null; Type = $null } }
     if ($null -eq $Text -or $Text.Length -eq 0) { return (& $bad 'empty') }
-    if ($Text.Length -gt $MaxBytes) { return (& $bad 'too large') }
+    if ($Text.Length -gt [Math]::Max($MaxBytes, $script:ImageRunFileMaxChars)) { return (& $bad 'too large') }
     try { $r = $Text.TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { return (& $bad 'not JSON') }
     if ($null -eq $r -or $r -isnot [pscustomobject]) { return (& $bad 'not JSON') }
     if ("$($r.version)" -eq '1') {
         if ($Caller -ne 'commons') { return (& $bad 'version') }
+        if ($Text.Length -gt $MaxBytes) { return (& $bad 'too large') }
         $v1 = Test-RunFile -Text $Text -MaxBytes $MaxBytes
         if (-not $v1.Ok) { return (& $bad $v1.Reason) }
         $typeName = "resume.$($r.phase)"
         if (-not $Types.ContainsKey($typeName)) { return (& $bad 'type') }
         $run = [pscustomobject][ordered]@{ version = 1; runId = "$($r.runId)"; jobId = "$($r.jobId)"; phase = "$($r.phase)"
-            type = $typeName; idempotencyKey = $null; input = $r.input }
+            type = $typeName; idempotencyKey = $null; input = $r.input; images = @() }
         return @{ Ok = $true; Reason = ''; Run = $run; Type = $Types[$typeName] }
     }
     if ("$($r.version)" -ne '2') { return (& $bad 'version') }
@@ -257,6 +268,14 @@ function ConvertTo-RunJob {
     if ($typeName -notmatch $script:TypeNamePattern -or -not $Types.ContainsKey($typeName)) { return (& $bad 'type') }
     $type = $Types[$typeName]
     if (@($type.callers) -notcontains $Caller) { return (& $bad 'caller') }
+    if ($Text.Length -gt $MaxBytes -and $type.acceptsImages -ne $true) { return (& $bad 'too large') }
+    $imgs = @()
+    if ((Test-HasProp $r 'images') -and $null -ne $r.images -and @($r.images).Count -gt 0) {
+        if ($type.acceptsImages -ne $true) { return (& $bad 'images (this type takes none)') }
+        $iv = ConvertTo-RunImages $r.images
+        if (-not $iv.Ok) { return (& $bad $iv.Reason) }
+        $imgs = @($iv.Images)
+    }
     $key = $null
     if ((Test-HasProp $r 'idempotencyKey') -and $null -ne $r.idempotencyKey) {
         $key = "$($r.idempotencyKey)"
@@ -286,7 +305,7 @@ function ConvertTo-RunJob {
     }
     if ("$($type.inputCheck)" -eq 'resume') { foreach ($x in 'mode', 'allowQuestions') { if (Test-HasProp $in $x) { $clean[$x] = $in.$x } } }
     $run = [pscustomobject][ordered]@{ version = 2; runId = "$($r.runId)"; jobId = $jobId; phase = $phase
-        type = $typeName; idempotencyKey = $key; input = [pscustomobject]$clean }
+        type = $typeName; idempotencyKey = $key; input = [pscustomobject]$clean; images = $imgs }
     return @{ Ok = $true; Reason = ''; Run = $run; Type = $type }
 }
 

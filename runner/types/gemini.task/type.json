@@ -1,5 +1,5 @@
 {
-  "_readme": "A generic, public task for Gemini that any Commons app or the hub can queue (README, 'How another app hands a job to Gemini'). Gemini only, no fallback: a caller always knows which provider saw its text, and nothing spills onto the Claude plan. Until providers.gemini.enabled is true every run ends provider_off. Never send private data: the type is public, so nothing gates it. No tools.",
+  "_readme": "A generic, public task for Gemini that any Commons app or the hub can queue (README, 'How another app hands a job to Gemini'). Gemini only, no fallback: a caller always knows which provider saw its text and images, and nothing spills onto the Claude plan. Until providers.gemini.enabled is true every run ends provider_off. Takes up to 4 images (png, jpeg, webp; 4 MB each, 12 MB in all). Never send private data or personal images: the type is public, so nothing gates it, and Google's free tier may use prompts and images to improve its models. No tools.",
   "callers": ["commons", "hub"],
   "priority": "normal",
   "lane": "background",
@@ -17,9 +17,17 @@
   "capGroup": "gemini.task",
   "tools": [],
   "sensitivity": "public",
+  "images": true,
   "input": [
-    { "name": "prompt", "maxChars": 20000, "required": true },
-    { "name": "context", "maxChars": 100000 }
+    {
+      "name": "prompt",
+      "maxChars": 20000,
+      "required": true
+    },
+    {
+      "name": "context",
+      "maxChars": 100000
+    }
   ],
   "requiredKeys": ["text"],
   "nonEmptyKeys": ["text"]

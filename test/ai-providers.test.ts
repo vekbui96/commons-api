@@ -29,7 +29,7 @@ const TYPES = path.join(ROOT, "runner", "types");
 const FAKE_CLAUDE = path.join(ROOT, "test", "fixtures", "fake-claude.mjs");
 const FAKE_CODEX = path.join(ROOT, "test", "fixtures", "fake-codex.mjs");
 const FAKE_OLLAMA = path.join(ROOT, "test", "fixtures", "fake-ollama.mjs");
-const FAKE_GEMINI = path.join(ROOT, "test", "fixtures", "fake-gemini.mjs");
+const FAKE_GEMINI = path.join(ROOT, "test", "fixtures", "fake-gemini-api.mjs");
 const SHELL = process.platform === "win32" ? "powershell.exe" : "pwsh";
 const available = spawnSync(SHELL, ["-NoProfile", "-Command", "exit 0"]).status === 0;
 
@@ -429,12 +429,16 @@ function runnerRoot({ verdict = "normal", providers = {} as Providers } = {}) {
     string,
     unknown
   > & { providers: Providers };
-  // Tests start with codex and gemini off and homes that do not exist (never Ve's real sign-ins);
-  // a test that wants one passes enabled + home.
+  // Tests start with codex and gemini off, a codex home and a gemini key file that do not exist (never
+  // Ve's real sign-in or key); a test that wants one passes enabled + home / keyFile.
   const merged: Providers = {
     ...config.providers,
     codex: { ...(config.providers.codex ?? {}), enabled: false, home: path.join(root, "no-codex-home") },
-    gemini: { ...(config.providers.gemini ?? {}), enabled: false, home: path.join(root, "no-gemini-home") },
+    gemini: {
+      ...(config.providers.gemini ?? {}),
+      enabled: false,
+      keyFile: path.join(root, "no-gemini-key.dat"),
+    },
   };
   for (const [k, v] of Object.entries(providers)) merged[k] = { ...(merged[k] ?? {}), ...v };
   const configPath = path.join(root, "config.json");
@@ -465,6 +469,7 @@ function runLane(
   r: { root: string; configPath: string; types: string },
   env: Record<string, string> = {},
   lane = "background",
+  geminiBaseUrl = "",
 ) {
   const res = spawnSync(
     "powershell.exe",
@@ -485,10 +490,7 @@ function runLane(
       process.execPath,
       "-CodexPrefix",
       FAKE_CODEX,
-      "-GeminiExe",
-      process.execPath,
-      "-GeminiPrefix",
-      FAKE_GEMINI,
+      ...(geminiBaseUrl ? ["-GeminiBaseUrl", geminiBaseUrl] : []),
       "-Direct",
       "-Lane",
       lane,
@@ -1013,191 +1015,290 @@ describe.skipIf(process.platform !== "win32")(
   },
 );
 
-// ---- gemini (the Gemini CLI on Ve's Google sign-in; runner-only, never private data) --------------
+// ---- gemini (the Gemini API on Ve's free-tier key; runner-only, never private data; images) ---------
 
-// A runner Gemini home with a Login with Google sign-in (fake tokens), or service-account credentials.
-function geminiHome(kind: "oauth" | "service" | "none" = "oauth") {
-  const home = tempDir("ai-gemini-home-");
-  mkdirSync(path.join(home, ".gemini"));
-  if (kind !== "none")
-    writeFileSync(
-      path.join(home, ".gemini", "oauth_creds.json"),
-      JSON.stringify(
-        kind === "oauth"
-          ? { access_token: "fake", refresh_token: "fake-refresh", token_type: "Bearer", expiry_date: 1 }
-          : { type: "service_account", client_email: "x@example.invalid", private_key: "fake" },
-      ),
-    );
-  return home;
+const FAKE_KEY = "AIzaFAKEfakeFAKEfakeFAKEfakeFAKEfake1234";
+// A 1x1 PNG, and the first bytes of a JPEG and a WebP (the runner checks signatures, not whole files).
+const PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const JPEG_B64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString("base64");
+const WEBP_B64 = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1").toString("base64");
+
+async function startGemini(record: string, mode = "ok"): Promise<string> {
+  const child = spawn(process.execPath, [FAKE_GEMINI, record, mode], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  children.push(child);
+  const port = await new Promise<number>((resolve, reject) => {
+    let buf = "";
+    child.stdout?.on("data", (d: Buffer) => {
+      buf += d.toString();
+      const m = /PORT (\d+)/.exec(buf);
+      if (m) resolve(Number(m[1] ?? 0));
+    });
+    child.on("exit", () => reject(new Error("fake gemini exited")));
+  });
+  return `http://127.0.0.1:${port}`;
 }
 
 describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, () => {
-  it("lets any type name gemini models (primary or fallback), refuses unknown ones and tools", () => {
+  it("lets public tool-less types name gemini models; image types may name gemini only and must be public", () => {
     const dir = tempDir("ai-gemini-types-");
-    writeType(dir, "hub.gemini", hubType({ normal: "gemini:gemini-2.5-pro", hold: "gemini:@default" }));
+    writeType(dir, "hub.gemini", hubType({ normal: "gemini:gemini-3.8-flash", hold: "gemini:@default" }));
     writeType(
       dir,
       "hub.geminifallback",
-      hubType({ normal: ["claude-haiku-5-5", "gemini:gemini-2.5-flash"] }),
+      hubType({ normal: ["claude-haiku-5-5", "gemini:gemini-3.1-flash-lite"] }),
     );
     writeType(dir, "hub.geminibad", hubType({ normal: "gemini:gpt-6.2-sol" }));
-    writeType(dir, "hub.geminitool", hubType({ normal: "gemini:gemini-2.5-flash" }, { tools: ["WebFetch"] }));
+    writeType(dir, "hub.geminiold", hubType({ normal: "gemini:gemini-2.5-pro" }));
+    writeType(dir, "hub.geminitool", hubType({ normal: "gemini:@default" }, { tools: ["WebFetch"] }));
+    writeType(dir, "hub.images", hubType({ normal: "gemini:@default" }, { images: true }));
+    writeType(
+      dir,
+      "hub.imgclaude",
+      hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }, { images: true }),
+    );
+    writeType(dir, "hub.imgcodex", hubType({ "no-opus": "codex:gpt-6-luna" }, { images: true }));
+    writeType(dir, "hub.imgollama", hubType({ hold: "ollama:qwen3.5:4b" }, { images: true }));
+    writeType(
+      dir,
+      "hub.imgprivate",
+      hubType({ normal: "gemini:@default" }, { images: true, sensitivity: "private" }),
+    );
+    writeType(dir, "hub.imgstring", hubType({ normal: "gemini:@default" }, { images: "yes" }));
     const out = ps(`
       $t = Get-AiTypes ${q(dir)}
       $cfg = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
       @{ ok = @($t.Types.Keys | Sort-Object); problems = @($t.Problems)
+         images = $t.Types['hub.images'].acceptsImages; plain = $t.Types['hub.gemini'].acceptsImages
          def = @(Resolve-TypeCandidates $t.Types['hub.gemini'] 'hold' $cfg | ForEach-Object { "$($_.Provider)|$($_.Model)" }) } | ConvertTo-Json -Depth 4`) as {
       ok: string[];
       problems: string[];
+      images: boolean;
+      plain: boolean;
       def: string[];
     };
-    expect(out.ok).toEqual(["hub.gemini", "hub.geminifallback"]);
+    expect(out.ok).toEqual(["hub.gemini", "hub.geminifallback", "hub.images"]);
+    expect(out.images).toBe(true);
+    expect(out.plain).toBe(false);
     const p = out.problems.join("\n");
     expect(p).toContain(
-      "hub.geminibad: models.normal 'gemini:gpt-6.2-sol' is not a gemini model the Gemini CLI offers",
+      "hub.geminibad: models.normal 'gemini:gpt-6.2-sol' is not a gemini model on the runner's list",
+    );
+    expect(p).toContain("hub.geminiold: models.normal 'gemini:gemini-2.5-pro' is not a gemini model");
+    expect(p).toContain(
+      "hub.geminitool: models.normal 'gemini:@default': only claude can run a type with tools",
     );
     expect(p).toContain(
-      "hub.geminitool: models.normal 'gemini:gemini-2.5-flash': only claude can run a type with tools",
+      "hub.imgclaude: models.normal 'claude-haiku-5-5': only gemini can run a type with images",
     );
-    expect(out.def).toEqual(["gemini|gemini-2.5-flash"]);
+    expect(p).toContain(
+      "hub.imgcodex: models.no-opus 'codex:gpt-6-luna': only gemini can run a type with images",
+    );
+    expect(p).toContain(
+      "hub.imgollama: models.hold 'ollama:qwen3.5:4b': only gemini can run a type with images",
+    );
+    expect(p).toContain("hub.imgprivate: a type with images must be public");
+    expect(p).toContain("hub.imgstring: images must be true or false");
+    expect(out.def).toEqual(["gemini|gemini-3.5-flash-lite"]);
   });
 
-  it("checks the gemini config block and builds the default paths without a user name", () => {
+  it("checks the gemini config block: off, a free-tier default, an absolute key file, no CLI leftovers", () => {
     const cfg = (providers: object) => q(JSON.stringify({ providers }));
     const out = ps(`
       $shipped = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "config.json"))}) | ConvertFrom-Json
       $s = Get-ProviderSettings $shipped 'gemini'
-      @{ enabled = $s.enabled; model = $s.defaultModel
-         shim = @(Test-ProviderConfig (${cfg({ gemini: { exe: "C:\\npm\\gemini.cmd" } })} | ConvertFrom-Json))
-         script = @(Test-ProviderConfig (${cfg({ gemini: { script: "gemini.js" } })} | ConvertFrom-Json))
-         home = @(Test-ProviderConfig (${cfg({ gemini: { home: "relative" } })} | ConvertFrom-Json))
-         model2 = @(Test-ProviderConfig (${cfg({ gemini: { defaultModel: "gpt-x" } })} | ConvertFrom-Json))
-         exe = Get-GeminiExe $s 'C:\\Program Files'
-         js = Get-GeminiScript $s 'C:\\Users\\someone'
-         dir = Get-GeminiHome $s 'C:\\Users\\someone' } | ConvertTo-Json -Depth 4`) as Record<
+      @{ enabled = $s.enabled; model = $s.defaultModel; cap = $s.dailyRuns; problems = @(Test-ProviderConfig $shipped).Count
+         rel = @(Test-ProviderConfig (${cfg({ gemini: { keyFile: "secrets\\k.dat" } })} | ConvertFrom-Json))
+         cli = @(Test-ProviderConfig (${cfg({ gemini: { home: "C:\\x" } })} | ConvertFrom-Json))
+         model2 = @(Test-ProviderConfig (${cfg({ gemini: { defaultModel: "gemini-2.5-flash" } })} | ConvertFrom-Json))
+         file = Get-GeminiKeyFile $s 'D:\\services\\resume-ai\\'
+         custom = Get-GeminiKeyFile ([pscustomobject]@{ keyFile = 'E:\\k.dat' }) 'D:\\x' } | ConvertTo-Json -Depth 4`) as Record<
       string,
       unknown
     >;
-    expect(out.enabled).toBe(false);
-    expect(out.model).toBe("gemini-2.5-flash");
-    expect(String(out.shim)).toContain("providers.gemini.exe must be an absolute path to node.exe");
-    expect(String(out.script)).toContain("providers.gemini.script must be an absolute path");
-    expect(String(out.home)).toContain("providers.gemini.home must be an absolute path");
+    expect(out).toMatchObject({ enabled: false, model: "gemini-3.5-flash-lite", cap: 20, problems: 0 });
+    expect(String(out.rel)).toContain("providers.gemini.keyFile must be an absolute path");
+    expect(String(out.cli)).toContain("providers.gemini.home belongs to the retired Gemini CLI adapter");
     expect(String(out.model2)).toContain("providers.gemini.defaultModel must be one of");
-    expect(out.exe).toBe("C:\\Program Files\\nodejs\\node.exe");
-    expect(out.js).toBe(
-      "C:\\Users\\someone\\AppData\\Roaming\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js",
-    );
-    expect(out.dir).toBe("C:\\Users\\someone\\.gemini-runner");
+    expect(out.file).toBe("D:\\services\\resume-ai\\secrets\\gemini-key.dat");
+    expect(out.custom).toBe("E:\\k.dat");
   });
 
-  it("builds a headless, tool-less gemini call with the deny-all admin policy", () => {
-    const out = ps(`
-      $a = Get-GeminiArgs -Model 'gemini-2.5-pro' -PolicyPath 'C:\\bin\\gemini-policy.toml'
-      $bad = $null; try { Get-GeminiArgs -Model 'm' -PolicyPath 'p' -Tools @('WebSearch') | Out-Null } catch { $bad = 'refused' }
-      $settings = $script:GeminiSettingsJson | ConvertFrom-Json
-      @{ args = @($a); bad = $bad; settings = $settings
-         sys = New-GeminiSystemPrompt -SystemPrompt "Do it.\`n" -SchemaJson '{"type":"object"}'
-         policy = [IO.File]::ReadAllText(${q(path.join(ROOT, "runner", "gemini-policy.toml"))}) } | ConvertTo-Json -Depth 8`) as {
-      args: string[];
-      bad: string;
-      settings: Record<string, Record<string, unknown>>;
-      sys: string;
-      policy: string;
-    };
-    expect(out.args).toEqual([
-      "-p",
-      expect.stringContaining("JSON object only"),
-      "--output-format",
-      "json",
-      "--model",
-      "gemini-2.5-pro",
-      "--skip-trust",
-      "--approval-mode",
-      "default",
-      "--extensions",
-      "none",
-      "--allowed-mcp-server-names",
-      "__none__",
-      "--admin-policy",
-      "C:\\bin\\gemini-policy.toml",
-    ]);
-    expect(out.args).not.toContain("--yolo");
-    expect(out.bad).toBe("refused");
-    expect(out.settings.security).toMatchObject({
-      auth: { selectedType: "oauth-personal", enforcedType: "oauth-personal" },
-      disableYoloMode: true,
+  it("validates run-file images: count, type, base64, signature and size", () => {
+    const im = (mimeType: string, data: string) => ({ mimeType, data });
+    const v = (images: unknown, pre = "") =>
+      `& { ${pre} $r = ConvertTo-RunImages (${q(JSON.stringify({ images }))} | ConvertFrom-Json).images; if ($r.Ok) { "ok:" + (@($r.Images | ForEach-Object { "$($_.mimeType)/$($_.bytes)" }) -join ',') } else { $r.Reason } }`;
+    const out = ps(`@{
+      three = ${v([im("image/png", PNG_B64), im("image/jpeg", JPEG_B64), im("image/webp", WEBP_B64)])}
+      upper = ${v([im("IMAGE/PNG", PNG_B64)])}
+      five = ${v([1, 2, 3, 4, 5].map(() => im("image/png", PNG_B64)))}
+      gif = ${v([im("image/gif", PNG_B64)])}
+      notb64 = ${v([im("image/png", "not base64!")])}
+      empty = ${v([im("image/png", "")])}
+      mismatch = ${v([im("image/png", JPEG_B64)])}
+      object = ${v({ mimeType: "image/png", data: PNG_B64 })}
+      big = ${v([im("image/png", PNG_B64)], "$script:ImageMaxBytes = 40;")}
+      total = ${v([im("image/png", PNG_B64), im("image/png", PNG_B64)], "$script:ImageMaxBytes = 4MB; $script:ImageMaxTotalBytes = 100;")} } | ConvertTo-Json`) as Record<
+      string,
+      string
+    >;
+    expect(out).toEqual({
+      three: "ok:image/png/69,image/jpeg/10,image/webp/16",
+      upper: "ok:image/png/69",
+      five: "images: at most 4",
+      gif: "image 1 type must be png, jpeg or webp",
+      notb64: "image 1 data is not base64",
+      empty: "image 1 has no data",
+      mismatch: "image 1 is not a image/png",
+      object: "images must be a list",
+      big: "image 1 is over 4 MB",
+      total: "images are over 12 MB in all",
     });
-    expect(out.settings.telemetry).toEqual({ enabled: false, logPrompts: false });
-    expect(out.settings.privacy).toEqual({ usageStatisticsEnabled: false });
-    expect(out.settings.admin).toMatchObject({ extensions: { enabled: false }, mcp: { enabled: false } });
-    expect(out.settings.mcpServers).toEqual({});
+  });
+
+  it("accepts images only for image types and lets only their run files be large", () => {
+    const dir = tempDir("ai-gemini-runjob-");
+    writeType(dir, "hub.text", hubType({ normal: "gemini:@default" }));
+    writeType(dir, "hub.pics", hubType({ normal: "gemini:@default" }, { images: true }));
+    // Each run file goes through a file: the large ones would not fit on a command line.
+    let n = 0;
+    const job = (type: string, extra: object = {}) => {
+      const f = path.join(dir, `job${++n}.json`);
+      writeFileSync(
+        f,
+        JSON.stringify({ version: 2, runId: "r_0123456789ab", type, input: { proposal: "x" }, ...extra }),
+      );
+      return q(f);
+    };
+    const pad = "y".repeat(500_000);
+    const out = ps(`
+      $t = (Get-AiTypes ${q(dir)}).Types
+      $c = { param($f) $r = ConvertTo-RunJob -Text ([IO.File]::ReadAllText($f)) -Caller 'hub' -Types $t; if ($r.Ok) { "ok:" + @($r.Run.images).Count } else { $r.Reason } }
+      @{ pics = & $c ${job("hub.pics", { images: [{ mimeType: "image/png", data: PNG_B64 }] })}
+         none = & $c ${job("hub.pics")}
+         textImages = & $c ${job("hub.text", { images: [{ mimeType: "image/png", data: PNG_B64 }] })}
+         textEmpty = & $c ${job("hub.text", { images: [] })}
+         bigText = & $c ${job("hub.text", { pad })}
+         bigPics = & $c ${job("hub.pics", { pad })}
+         badImage = & $c ${job("hub.pics", { images: [{ mimeType: "image/png", data: JPEG_B64 }] })} } | ConvertTo-Json`) as Record<
+      string,
+      string
+    >;
+    expect(out).toEqual({
+      pics: "ok:1",
+      none: "ok:0",
+      textImages: "images (this type takes none)",
+      textEmpty: "ok:0",
+      bigText: "too large",
+      bigPics: "ok:0",
+      badImage: "image 1 is not a image/png",
+    });
+  });
+
+  it("builds a tool-less generateContent body and maps replies, refusing tool calls", () => {
+    const j = (o: object) => q(JSON.stringify(o));
+    const parts = (p: object[], finishReason = "STOP") => ({
+      candidates: [{ content: { parts: p }, finishReason }],
+      usageMetadata: {
+        promptTokenCount: 9,
+        candidatesTokenCount: 3,
+        thoughtsTokenCount: 2,
+        cachedContentTokenCount: 1,
+      },
+      modelVersion: "gemini-3.5-flash-lite-001",
+    });
+    const err = (code: number, status: string, reason = "") =>
+      j({ error: { code, status, message: "m", details: reason ? [{ reason }] : [] } });
+    const out = ps(`
+      $g = { param($c, $b) $r = Read-GeminiReply -StatusCode $c -Body $b; "$($r.Status)|$(@($r.Warnings) -join ',')|$($r.Text)|$($r.Model)|$($r.Usage.inputTokens)/$($r.Usage.outputTokens)" }
+      $body = New-GeminiBody -SystemPrompt 'Sys "quoted"' -InputText "Type: x\`nline" -Images @(@{ mimeType = 'image/png'; data = '${PNG_B64}' })
+      $bad = $null; try { New-GeminiBody -SystemPrompt 's' -InputText 'i' -Images @(@{ mimeType = 'image/gif'; data = 'AAAA' }) | Out-Null } catch { $bad = 'refused' }
+      @{ body = ($body | ConvertFrom-Json); bad = $bad
+         sys = New-GeminiSystemPrompt -SystemPrompt "Do it.\`n" -SchemaJson '{"type":"object"}'
+         urls = @(@('https://generativelanguage.googleapis.com', 'http://127.0.0.1:9', 'https://example.com', 'https://generativelanguage.googleapis.com/x') | ForEach-Object { if (Test-GeminiBaseUrl $_ $false) { 'no' } else { 'ok' } })
+         testUrls = @(@('http://127.0.0.1:9', 'http://[::1]:9', 'http://10.0.0.1:9') | ForEach-Object { if (Test-GeminiBaseUrl $_ $true) { 'no' } else { 'ok' } })
+         ok = & $g 200 ${j(parts([{ text: "skip", thought: true }, { text: '{"oneLine":' }, { text: '"x"}' }]))}
+         fence = & $g 200 ${j(parts([{ text: '```json\n{"a":1}\n```' }]))}
+         tool = & $g 200 ${j(parts([{ functionCall: { name: "x" } }]))}
+         code = & $g 200 ${j(parts([{ text: "a" }, { executableCode: { code: "x" } }]))}
+         odd = & $g 200 ${j(parts([{ inlineData: { mimeType: "image/png", data: "AA" } }]))}
+         blocked = & $g 200 ${j({ promptFeedback: { blockReason: "SAFETY" } })}
+         safety = & $g 200 ${j(parts([], "SAFETY"))}
+         truncated = & $g 200 ${j(parts([{ text: '{"a":' }], "MAX_TOKENS"))}
+         empty = & $g 200 ${j(parts([{ text: " " }]))}
+         nocand = & $g 200 '{}'
+         notjson = & $g 200 'nope'
+         limit = & $g 429 ${err(429, "RESOURCE_EXHAUSTED")}
+         badkey = & $g 400 ${err(400, "INVALID_ARGUMENT", "API_KEY_INVALID")}
+         region = & $g 400 ${err(400, "FAILED_PRECONDITION")}
+         bad400 = & $g 400 ${err(400, "INVALID_ARGUMENT")}
+         denied = & $g 403 ${err(403, "PERMISSION_DENIED")}
+         unauth = & $g 401 ''
+         missing = & $g 404 ${err(404, "NOT_FOUND")}
+         busy = & $g 503 ''
+         boom = & $g 500 '' } | ConvertTo-Json -Depth 10`) as Record<string, unknown> & {
+      body: Record<string, unknown> & { contents: { role: string; parts: Record<string, unknown>[] }[] };
+    };
+    expect(Object.keys(out.body).sort()).toEqual(["contents", "generationConfig", "systemInstruction"]);
+    expect(out.body.systemInstruction).toEqual({ parts: [{ text: 'Sys "quoted"' }] });
+    expect(out.body.contents).toEqual([
+      {
+        role: "user",
+        parts: [{ text: "Type: x\nline" }, { inlineData: { mimeType: "image/png", data: PNG_B64 } }],
+      },
+    ]);
+    expect(out.body.generationConfig).toEqual({ responseMimeType: "application/json", candidateCount: 1 });
+    expect(out.bad).toBe("refused");
     expect(out.sys).toMatch(
       /^Do it\.\n\n---\n\nOutput: reply with exactly one JSON object[\s\S]*\{"type":"object"\}\n$/,
     );
-    expect(out.policy).toMatch(/toolName = "\*"\s*\ndecision = "deny"\s*\npriority = 999/);
+    expect(out.urls).toEqual(["ok", "no", "no", "no"]);
+    expect(out.testUrls).toEqual(["ok", "ok", "no"]);
+    const rest = { ...out } as Record<string, unknown>;
+    for (const k of ["body", "bad", "sys", "urls", "testUrls"]) delete rest[k];
+    expect(rest).toEqual({
+      ok: 'ok||{"oneLine":"x"}|gemini-3.5-flash-lite-001|9/5',
+      fence: 'ok||{"a":1}|gemini-3.5-flash-lite-001|9/5',
+      tool: "runner_misconfigured|gemini_tool:functionCall||gemini-3.5-flash-lite-001|9/5",
+      code: "runner_misconfigured|gemini_tool:executableCode||gemini-3.5-flash-lite-001|9/5",
+      odd: "runner_misconfigured|gemini_part:inlineData||gemini-3.5-flash-lite-001|9/5",
+      blocked: "runner_failed|gemini_blocked:SAFETY|||0/0",
+      safety: "runner_failed|gemini_blocked:SAFETY||gemini-3.5-flash-lite-001|9/5",
+      truncated: 'ok|gemini_truncated|{"a":|gemini-3.5-flash-lite-001|9/5',
+      empty: "invalid_output|||gemini-3.5-flash-lite-001|9/5",
+      nocand: "invalid_output||||0/0",
+      notjson: "runner_failed||||0/0",
+      limit: "provider_unavailable|gemini_limit|||0/0",
+      badkey: "provider_unavailable|gemini_key_invalid|||0/0",
+      region: "provider_unavailable|gemini_not_available|||0/0",
+      bad400: "runner_failed|gemini_http_400|||0/0",
+      denied: "provider_unavailable|gemini_key_rejected|||0/0",
+      unauth: "provider_unavailable|gemini_key_rejected|||0/0",
+      missing: "provider_unavailable|gemini_model_missing|||0/0",
+      busy: "provider_unavailable|gemini_overloaded|||0/0",
+      boom: "runner_failed|gemini_http_500|||0/0",
+    });
   });
 
-  it("accepts only a Login with Google sign-in, finds every .env the CLI would load, and maps its output", () => {
-    const j = (o: object) => q(JSON.stringify(o));
-    const st = (calls = 0) => ({
-      models: {
-        "gemini-2.5-flash": { api: { totalRequests: 1 }, tokens: { prompt: 9, candidates: 3, cached: 2 } },
-      },
-      tools: { totalCalls: calls, byName: calls ? { run_shell_command: {} } : {} },
-    });
+  it("trusts a key file only when Ve, SYSTEM and Administrators alone have access", () => {
+    const me = "S-1-5-21-1-2-3-1001";
+    const e = (Sid: string, Allow = true, InheritOnly = false) =>
+      `@{ Sid = '${Sid}'; Rights = 1; Allow = $${Allow}; InheritOnly = $${InheritOnly} }`;
     const out = ps(`
-      $g = { param($o, $e = '', $c = 0, $to = $false) $r = Read-GeminiOutput -StdOut $o -StdErr $e -ExitCode $c -TimedOut $to; "$($r.Status)|$(@($r.Warnings) -join ',')|$($r.Text)|$($r.Model)|$($r.Usage.inputTokens)/$($r.Usage.outputTokens)" }
-      @{ oauth = Test-GeminiAuth '{"access_token":"a","refresh_token":"r"}'
-         adc = Test-GeminiAuth '{"type":"service_account","private_key":"k"}'
-         userAdc = Test-GeminiAuth '{"type":"authorized_user","refresh_token":"r"}'
-         noRefresh = Test-GeminiAuth '{"access_token":"a"}'
-         none = Test-GeminiAuth ''
-         envs = @(Get-GeminiEnvFileCandidates 'D:\\svc\\work\\r1\\gemini')
-         ok = & $g ${j({ response: '{"oneLine":"x"}', stats: st() })}
-         fence = & $g ${j({ response: '```json\n{"oneLine":"x"}\n```', stats: st() })}
-         prefixed = & $g ("Opening something\`n" +${j({ response: '{"a":1}', stats: st() })})
-         tool = & $g ${j({ response: "{}", stats: st(1) })}
-         policy = & $g ${j({ response: "{}", stats: st() })} '[ADMIN] Policy file error in gemini-policy.toml:'
-         nologin = & $g ${j({ error: { type: "Error", message: "Please set an Auth method", code: 41 } })} '' 41
-         cancelled = & $g 'Opening authentication page in your browser. Do you want to continue? [Y/n]: n' 'Authentication cancelled by user.' 130
-         stuck = & $g 'Opening authentication page in your browser.' '' $null $true
-         limit = & $g ${j({ error: { message: "Quota exceeded RESOURCE_EXHAUSTED", code: 1 } })} '' 1
-         failed = & $g ${j({ error: { message: "boom", code: 1 } })} '' 1
-         turns = & $g ${j({ error: { message: "max turns", code: 53 } })} '' 53
-         empty = & $g ${j({ response: "", stats: st() })}
-         slow = & $g '' '' $null $true } | ConvertTo-Json -Depth 4`) as Record<string, unknown>;
+      $f = { param($o, $e) $x = Get-KeyFileAclProblem $o $e '${me}'; if ($x) { $x } else { 'ok' } }
+      @{ ok = & $f '${me}' @(${e(me)}, ${e("S-1-5-18")}, ${e("S-1-5-32-544")})
+         users = & $f '${me}' @(${e(me)}, ${e("S-1-5-32-545")})
+         other = & $f 'S-1-5-21-9-9-9-500' @(${e(me)})
+         deny = & $f 'S-1-5-32-544' @(${e(me)}, ${e("S-1-1-0", false)})
+         inherit = & $f '${me}' @(${e(me)}, ${e("S-1-1-0", true, true)}) } | ConvertTo-Json`);
     expect(out).toEqual({
-      oauth: "ok",
-      adc: "not_oauth",
-      userAdc: "ok",
-      noRefresh: "not_logged_in",
-      none: "not_logged_in",
-      envs: [
-        "D:\\svc\\work\\r1\\gemini\\.env",
-        "D:\\svc\\work\\r1\\gemini\\.gemini\\.env",
-        "D:\\svc\\work\\r1\\.env",
-        "D:\\svc\\work\\r1\\.gemini\\.env",
-        "D:\\svc\\work\\.env",
-        "D:\\svc\\work\\.gemini\\.env",
-        "D:\\svc\\.env",
-        "D:\\svc\\.gemini\\.env",
-        "D:\\.env",
-        "D:\\.gemini\\.env",
-      ],
-      ok: 'ok||{"oneLine":"x"}|gemini-2.5-flash|9/3',
-      fence: 'ok||{"oneLine":"x"}|gemini-2.5-flash|9/3',
-      prefixed: 'ok||{"a":1}|gemini-2.5-flash|9/3',
-      tool: "runner_misconfigured|gemini_tool:run_shell_command|||0/0",
-      policy: "runner_misconfigured|gemini_policy|||0/0",
-      nologin: "provider_unavailable|gemini_not_logged_in|||0/0",
-      cancelled: "provider_unavailable|gemini_not_logged_in|||0/0",
-      stuck: "provider_unavailable|gemini_not_logged_in|||0/0",
-      limit: "provider_unavailable|gemini_limit|||0/0",
-      failed: "runner_failed||||0/0",
-      turns: "runner_failed|gemini_turn_limit|||0/0",
-      empty: "invalid_output|||gemini-2.5-flash|9/3",
-      slow: "timeout||||0/0",
+      ok: "ok",
+      users: "S-1-5-32-545 has access",
+      other: "owner S-1-5-21-9-9-9-500 is not the runner user, SYSTEM or Administrators",
+      deny: "ok",
+      inherit: "ok",
     });
   });
 
@@ -1206,7 +1307,7 @@ describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, 
     writePolicy(root, { codex: true, ollama: true, gemini: true });
     const out = ps(`
       $t = [pscustomobject]@{ sensitivity = 'private' }
-      $c = @(@('gemini:gemini-2.5-flash', 'codex:gpt-6-luna', 'claude-haiku-5-5') | ForEach-Object { ConvertTo-ModelSpec $_ })
+      $c = @(@('gemini:gemini-3.5-flash-lite', 'codex:gpt-6-luna', 'claude-haiku-5-5') | ForEach-Object { ConvertTo-ModelSpec $_ })
       $r = Select-PrivateCandidates -Candidates $c -Type $t -PolicyDir ${q(path.join(root, "policy"))} -CheckAcl $false
       $pub = Select-PrivateCandidates -Candidates $c -Type ([pscustomobject]@{ sensitivity = 'public' }) -PolicyDir ${q(path.join(root, "policy"))} -CheckAcl $false
       @{ priv = (@($r.Allowed | ForEach-Object { $_.Provider }) -join ',') + '|' + (@($r.Warnings) -join ',')
@@ -1215,118 +1316,223 @@ describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, 
   });
 });
 
-describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 gemini", { timeout: 120_000 }, () => {
-  it("runs a gemini type: per-run home with only settings and the sign-in copy, empty dir, no keys, nothing left behind", () => {
-    const home = geminiHome();
-    const r = runnerRoot({ providers: { gemini: { enabled: true, home } } });
-    writeType(r.types, "hub.gemini", hubType({ normal: "gemini:gemini-2.5-pro" }));
+describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 gemini", { timeout: 180_000 }, () => {
+  // A DPAPI key file like gemini-key.ps1 writes (LocalMachine scope, the runner's entropy).
+  function geminiKey() {
+    const file = path.join(tempDir("ai-gemini-key-"), "gemini-key.dat");
+    ps(`[IO.File]::WriteAllBytes(${q(file)}, (Protect-GeminiKey '${FAKE_KEY}')); '1'`);
+    return file;
+  }
+  type Seen = { method: string; url: string; headers: Record<string, string>; body: string };
+  const seenOf = (record: string) => JSON.parse(readFileSync(record, "utf8")) as Seen;
+  const gem = (keyFile: string) => ({ providers: { gemini: { enabled: true, keyFile } } });
+  const allText = (root: string) =>
+    [
+      ...["out", path.join("out", "hub"), path.join("out", "selftest")].flatMap((d) =>
+        existsSync(path.join(root, d))
+          ? readdirSync(path.join(root, d))
+              .filter((f) => f.endsWith(".json"))
+              .map((f) => readFileSync(path.join(root, d, f), "utf8"))
+          : [],
+      ),
+      readFileSync(path.join(root, "state", "usage.jsonl"), "utf8"),
+      readFileSync(path.join(root, "logs", "runner.log"), "utf8"),
+    ].join("\n");
+  const res = (root: string, dir: string, id: string) =>
+    JSON.parse(readFileSync(path.join(root, "out", dir, `${id}.json`), "utf8")) as Record<string, unknown>;
+
+  it("calls generateContent with the key in the header only, no tools, and leaves no key or work dir behind", async () => {
+    const record = path.join(tempDir("ai-gemini-rec-"), "record.json");
+    const url = await startGemini(record);
+    const r = runnerRoot(gem(geminiKey()));
+    writeType(r.types, "hub.gemini", hubType({ normal: "gemini:gemini-3.8-flash" }));
     hubJob(r.root, "r_gemini000001", "hub.gemini");
-    const record = path.join(r.root, "record.json");
-    runLane(r, { FAKE_GEMINI_RECORD: record });
+    runLane(r, {}, "background", url);
     expect(hubResult(r.root, "r_gemini000001")).toMatchObject({
       outcome: "ok",
       started: true,
       provider: "gemini",
-      model: "gemini-2.5-flash",
+      model: "gemini-3.8-flash-001",
       turns: 1,
-      usage: { inputTokens: 150, outputTokens: 25, costUsdNotional: 0 },
+      usage: { inputTokens: 120, outputTokens: 25, costUsdNotional: 0 },
+      tokenState: "n/a (http)",
       output: { oneLine: "gemini oneLine" },
       warnings: [],
     });
-    const seen = JSON.parse(readFileSync(record, "utf8")) as {
-      args: string[];
-      stdin: string;
-      system: string;
-      cwd: string;
-      cwdEntries: string[];
-      home: string;
-      homeEntries: string[];
-      env: string[];
-      telemetry: string;
+    const seen = seenOf(record);
+    expect(seen.method).toBe("POST");
+    expect(seen.url).toBe("/v1beta/models/gemini-3.8-flash:generateContent");
+    expect(seen.headers["x-goog-api-key"]).toBe(FAKE_KEY);
+    expect(seen.body).not.toContain(FAKE_KEY);
+    const body = JSON.parse(seen.body) as Record<string, unknown> & {
+      systemInstruction: { parts: { text: string }[] };
+      contents: { parts: { text: string }[] }[];
     };
-    expect(seen.args).toContain("gemini-2.5-pro");
-    expect(path.basename(seen.cwd)).toBe("gemini");
-    expect(seen.cwdEntries).toEqual([]);
-    expect(seen.home).not.toBe(home);
-    expect(path.basename(seen.home)).toBe("gemini-home");
-    expect(seen.homeEntries).toEqual(["oauth_creds.json", "settings.json"]);
-    expect(seen.env).toEqual([]);
-    expect(seen.telemetry).toBe("false");
-    expect(seen.system.startsWith(PROMPT)).toBe(true);
-    expect(seen.system).toContain('"required":["oneLine"]');
-    expect(seen.stdin.replace(/^\W+/, "")).toMatch(/^Type: hub\.gemini\n/);
-    expect(usageLines(r.root)[0]).toMatchObject({ provider: "gemini", inputTokens: 150 });
+    expect(Object.keys(body).sort()).toEqual(["contents", "generationConfig", "systemInstruction"]);
+    expect(body.systemInstruction.parts[0]?.text.startsWith(PROMPT)).toBe(true);
+    expect(body.systemInstruction.parts[0]?.text).toContain('"required":["oneLine"]');
+    expect(body.contents[0]?.parts).toHaveLength(1);
+    expect(body.contents[0]?.parts[0]?.text).toMatch(/^Type: hub\.gemini\n/);
+    expect(usageLines(r.root)[0]).toMatchObject({ provider: "gemini", inputTokens: 120 });
     expect(daily(r.root)).toMatchObject({ providers: { gemini: 1 } });
     expect(existsSync(path.join(r.root, "work", "r_gemini000001"))).toBe(false);
-    // Ve's sign-in home is only read.
-    expect(readdirSync(path.join(home, ".gemini"))).toEqual(["oauth_creds.json"]);
+    expect(allText(r.root)).not.toContain(FAKE_KEY);
   });
 
-  it("refuses a gemini run that called a tool or lost its policy, and service-account credentials", () => {
-    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
-    writeType(r.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
-    hubJob(r.root, "r_gemtool00001", "hub.gemini");
-    runLane(r, { FAKE_GEMINI_MODE: "tool" });
-    expect(hubResult(r.root, "r_gemtool00001")).toMatchObject({
-      outcome: "runner_misconfigured",
-      output: null,
-      warnings: ["gemini_tool:run_shell_command"],
-    });
-    hubJob(r.root, "r_gempolicy001", "hub.gemini");
-    runLane(r, { FAKE_GEMINI_MODE: "policyerr" });
-    expect(hubResult(r.root, "r_gempolicy001")).toMatchObject({
-      outcome: "runner_misconfigured",
-      warnings: ["gemini_policy"],
-    });
-
-    const s = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome("service") } } });
-    writeType(s.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
-    hubJob(s.root, "r_gemsvc000001", "hub.gemini");
-    runLane(s);
-    expect(hubResult(s.root, "r_gemsvc000001")).toMatchObject({
-      outcome: "runner_misconfigured",
+  it("sends images as inlineData for image types (gemini.task from commons, runner.geminiimage) and refuses them elsewhere", async () => {
+    const record = path.join(tempDir("ai-gemini-rec-"), "record.json");
+    const url = await startGemini(record);
+    const r = runnerRoot(gem(geminiKey()));
+    mkdirSync(path.join(r.root, "queue", "selftest"), { recursive: true });
+    writeFileSync(
+      path.join(r.root, "queue", "r_gemimgcom001.json"),
+      JSON.stringify({
+        version: 2,
+        runId: "r_gemimgcom001",
+        type: "gemini.task",
+        input: { prompt: "Describe the images." },
+        images: [
+          { mimeType: "image/png", data: PNG_B64 },
+          { mimeType: "image/jpeg", data: JPEG_B64 },
+        ],
+      }),
+    );
+    runLane(r, {}, "background", url);
+    expect(res(r.root, "", "r_gemimgcom001")).toMatchObject({
+      outcome: "ok",
       provider: "gemini",
-      warnings: ["gemini_not_oauth"],
+      caller: "commons",
+      output: { text: "gemini text" },
+      warnings: [],
     });
+    const body = JSON.parse(seenOf(record).body) as {
+      contents: { parts: ({ text: string } | { inlineData: { mimeType: string; data: string } })[] }[];
+    };
+    const p = body.contents[0]?.parts ?? [];
+    expect(p).toHaveLength(3);
+    expect((p[0] as { text: string }).text).toContain(
+      "Images: 2 attached after this text, in order (image/png, image/jpeg)",
+    );
+    expect(p.slice(1)).toEqual([
+      { inlineData: { mimeType: "image/png", data: PNG_B64 } },
+      { inlineData: { mimeType: "image/jpeg", data: JPEG_B64 } },
+    ]);
 
-    // A .env where the CLI would look (here the runner root, a parent of the work dir) refuses the run.
-    const e = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
-    writeFileSync(path.join(e.root, ".env"), "GEMINI_API_KEY=fake\n");
-    writeType(e.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
-    hubJob(e.root, "r_gemenv000001", "hub.gemini");
-    runLane(e);
-    expect(hubResult(e.root, "r_gemenv000001")).toMatchObject({
-      outcome: "runner_misconfigured",
-      warnings: ["gemini_env_file"],
+    // The image self-test type: a generated solid red PNG; the reply names the colour.
+    const png = ps(`ConvertTo-Json (New-SolidColourPng 'Red')`) as string;
+    writeFileSync(
+      path.join(r.root, "queue", "selftest", "r_stgemimg0001.json"),
+      JSON.stringify({
+        version: 2,
+        runId: "r_stgemimg0001",
+        type: "runner.geminiimage",
+        input: { question: "What colour is this image?" },
+        images: [{ mimeType: "image/png", data: png }],
+      }),
+    );
+    // A bad signature on an image type, and images on a type that takes none.
+    mkdirSync(path.join(r.root, "queue", "hub"), { recursive: true });
+    const hubFile = (id: string, type: string, input: object, images: object[]) =>
+      writeFileSync(
+        path.join(r.root, "queue", "hub", `${id}.json`),
+        JSON.stringify({ version: 2, runId: id, type, input, images }),
+      );
+    hubFile("r_gemimgbad001", "gemini.task", { prompt: "x" }, [{ mimeType: "image/png", data: JPEG_B64 }]);
+    writeType(r.types, "hub.textonly", hubType({ normal: "gemini:@default" }));
+    hubFile("r_gemimgbad002", "hub.textonly", { proposal: "x" }, [{ mimeType: "image/png", data: PNG_B64 }]);
+    runLane(r, {}, "background", url);
+    expect(res(r.root, "selftest", "r_stgemimg0001")).toMatchObject({
+      outcome: "ok",
+      provider: "gemini",
+      output: { colour: "red" },
     });
+    const sent = JSON.parse(seenOf(record).body) as { contents: { parts: Record<string, unknown>[] }[] };
+    expect(sent.contents[0]?.parts[1]).toEqual({ inlineData: { mimeType: "image/png", data: png } });
+    expect(res(r.root, "hub", "r_gemimgbad001")).toMatchObject({ outcome: "invalid_job", started: false });
+    expect(res(r.root, "hub", "r_gemimgbad002")).toMatchObject({ outcome: "invalid_job", started: false });
+    const log = readFileSync(path.join(r.root, "logs", "runner.log"), "utf8");
+    expect(log).toContain("run r_gemimgbad001 invalid: image 1 is not a image/png");
+    expect(log).toContain("run r_gemimgbad002 invalid: images (this type takes none)");
   });
 
-  it("falls back when gemini is not signed in, out of quota or off", () => {
-    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome("none") } } });
-    writeType(r.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
-    hubJob(r.root, "r_gemnone00001", "hub.gemini");
-    runLane(r);
-    expect(hubResult(r.root, "r_gemnone00001")).toMatchObject({
-      outcome: "ok",
-      provider: "claude",
-      warnings: ["gemini_not_logged_in", "fallback:gemini>claude"],
-    });
+  it("refuses a reply with a tool call, a blocked prompt or an oversized body", async () => {
+    for (const [mode, outcome, warnings] of [
+      ["tool", "runner_misconfigured", ["gemini_tool:functionCall"]],
+      ["blocked", "runner_failed", ["gemini_blocked:SAFETY"]],
+      ["big", "runner_failed", ["gemini_reply_too_large"]],
+    ] as const) {
+      const url = await startGemini("", mode);
+      const r = runnerRoot(gem(geminiKey()));
+      writeType(r.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
+      hubJob(r.root, "r_gemrefuse001", "hub.gemini");
+      runLane(r, {}, "background", url);
+      expect(hubResult(r.root, "r_gemrefuse001")).toMatchObject({
+        outcome,
+        provider: "gemini",
+        output: null,
+        warnings,
+      });
+    }
+  });
 
-    const q2 = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
-    writeType(q2.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
-    hubJob(q2.root, "r_gemquota0001", "hub.gemini");
-    runLane(q2, { FAKE_GEMINI_MODE: "limit" });
-    expect(hubResult(q2.root, "r_gemquota0001")).toMatchObject({
+  it("falls back when gemini has a bad key, no quota, no model or no network; no key is provider_unavailable", async () => {
+    for (const [mode, warning] of [
+      ["limit", "gemini_limit"],
+      ["badkey", "gemini_key_invalid"],
+      ["forbidden", "gemini_key_rejected"],
+      ["missing", "gemini_model_missing"],
+      ["overloaded", "gemini_overloaded"],
+    ] as const) {
+      const url = await startGemini("", mode);
+      const r = runnerRoot(gem(geminiKey()));
+      writeType(r.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
+      hubJob(r.root, "r_gemfall00001", "hub.gemini");
+      runLane(r, {}, "background", url);
+      expect(hubResult(r.root, "r_gemfall00001")).toMatchObject({
+        outcome: "ok",
+        provider: "claude",
+        warnings: [warning, "fallback:gemini>claude"],
+      });
+      expect(daily(r.root)).toMatchObject({ providers: { gemini: 1, claude: 1 } });
+    }
+
+    const record = path.join(tempDir("ai-gemini-rec-"), "record.json");
+    const url = await startGemini(record);
+    const nokey = runnerRoot({ providers: { gemini: { enabled: true } } });
+    writeType(nokey.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
+    hubJob(nokey.root, "r_gemnokey0001", "hub.gemini");
+    runLane(nokey, {}, "background", url);
+    expect(hubResult(nokey.root, "r_gemnokey0001")).toMatchObject({
+      outcome: "provider_unavailable",
+      provider: "gemini",
+      warnings: ["gemini_no_key"],
+    });
+    const junk = path.join(tempDir("ai-gemini-junk-"), "k.dat");
+    writeFileSync(junk, "not a dpapi blob");
+    const bad = runnerRoot(gem(junk));
+    writeType(bad.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
+    hubJob(bad.root, "r_gemjunk00001", "hub.gemini");
+    runLane(bad, {}, "background", url);
+    expect(hubResult(bad.root, "r_gemjunk00001")).toMatchObject({
+      outcome: "provider_unavailable",
+      warnings: ["gemini_key_unreadable"],
+    });
+    expect(existsSync(record)).toBe(false);
+
+    const down = runnerRoot(gem(geminiKey()));
+    writeType(down.types, "hub.gemini", hubType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
+    hubJob(down.root, "r_gemdown00001", "hub.gemini");
+    runLane(down, {}, "background", `http://127.0.0.1:${await closedPort()}`);
+    expect(hubResult(down.root, "r_gemdown00001")).toMatchObject({
       outcome: "ok",
       provider: "claude",
-      warnings: ["gemini_limit", "fallback:gemini>claude"],
+      warnings: ["gemini_unreachable", "fallback:gemini>claude"],
     });
-    expect(daily(q2.root)).toMatchObject({ providers: { gemini: 1, claude: 1 } });
 
     const off = runnerRoot();
     writeType(off.types, "hub.gemini", hubType({ normal: "gemini:@default" }));
     hubJob(off.root, "r_gemoff000001", "hub.gemini");
-    runLane(off);
+    runLane(off, {}, "background", url);
     expect(hubResult(off.root, "r_gemoff000001")).toMatchObject({
       outcome: "provider_off",
       started: false,
@@ -1334,15 +1540,16 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 gemini", { tim
     });
   });
 
-  it("never starts gemini for a private type, whatever the policy says; falls to the next allowed candidate", () => {
-    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
+  it("never calls gemini for a private type, whatever the policy says; falls to the next allowed candidate", async () => {
+    const record = path.join(tempDir("ai-gemini-rec-"), "record.json");
+    const url = await startGemini(record);
+    const r = runnerRoot(gem(geminiKey()));
     writePolicy(r.root, { codex: true, ollama: true, gemini: true });
     writeType(r.types, "hub.secret", privateType({ normal: "gemini:@default" }));
     writeType(r.types, "hub.secretmix", privateType({ normal: ["gemini:@default", "claude-haiku-5-5"] }));
     hubJob(r.root, "r_gempriv00001", "hub.secret");
     hubJob(r.root, "r_gempriv00002", "hub.secretmix");
-    const record = path.join(r.root, "record.json");
-    runLane(r, { FAKE_GEMINI_RECORD: record });
+    runLane(r, {}, "background", url);
     expect(hubResult(r.root, "r_gempriv00001")).toMatchObject({
       outcome: "provider_not_allowed",
       started: false,
@@ -1357,8 +1564,9 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 gemini", { tim
     expect(existsSync(record)).toBe(false);
   });
 
-  it("ships runner.pinggemini, runner.privategemini and gemini.task (commons and hub callers)", () => {
-    const r = runnerRoot({ providers: { gemini: { enabled: true, home: geminiHome() } } });
+  it("ships runner.pinggemini, runner.privategemini and gemini.task (commons and hub callers)", async () => {
+    const url = await startGemini("");
+    const r = runnerRoot(gem(geminiKey()));
     writePolicy(r.root, { codex: false, ollama: false });
     mkdirSync(path.join(r.root, "queue", "selftest"), { recursive: true });
     mkdirSync(path.join(r.root, "queue", "hub"), { recursive: true });
@@ -1379,28 +1587,23 @@ describe.skipIf(process.platform !== "win32")("runner/run-job.ps1 gemini", { tim
       });
     writeFileSync(path.join(r.root, "queue", "r_gemtaskcom01.json"), task("r_gemtaskcom01"));
     writeFileSync(path.join(r.root, "queue", "hub", "r_gemtaskhub01.json"), task("r_gemtaskhub01"));
-    runLane(r);
-    const res = (dir: string, id: string) =>
-      JSON.parse(readFileSync(path.join(r.root, "out", dir, `${id}.json`), "utf8")) as Record<
-        string,
-        unknown
-      >;
-    expect(res("selftest", "r_stgemini0001")).toMatchObject({
+    runLane(r, {}, "background", url);
+    expect(res(r.root, "selftest", "r_stgemini0001")).toMatchObject({
       outcome: "ok",
       provider: "gemini",
+      model: "gemini-3.5-flash-lite-001",
       output: { reply: "gemini reply" },
     });
-    expect(res("selftest", "r_stprivgem001")).toMatchObject({
+    expect(res(r.root, "selftest", "r_stprivgem001")).toMatchObject({
       outcome: "provider_not_allowed",
       started: false,
       warnings: ["gemini_private_not_allowed"],
     });
-    // commons' v2 files live in queue\ itself; results land in out\ with the v2 shape.
     for (const [dir, id, caller] of [
       ["", "r_gemtaskcom01", "commons"],
       ["hub", "r_gemtaskhub01", "hub"],
     ] as const)
-      expect(res(dir, id)).toMatchObject({
+      expect(res(r.root, dir, id)).toMatchObject({
         version: 2,
         type: "gemini.task",
         caller,

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   The runner's provider layer: which model families a job type may name, the providers block in
-  config.json, per-provider daily caps, and the pure halves of the codex and ollama adapters.
+  config.json, per-provider daily caps, the pure halves of the codex adapter and the gemini and ollama HTTP adapters.
   Dot-sourced by lib.ps1 (so by run-job.ps1, install-runner.ps1 and the tests). Windows PowerShell 5.1
   and pwsh 7 compatible. Keep this file ASCII.
 
@@ -12,7 +12,7 @@
   signed in, unreachable, out of allowance). The plan-budget verdict gates claude only.
 
   Every provider is tool-less except claude with the WebSearch/WebFetch menu: a type with tools may
-  name claude models only. Plan: D:\projects\plans\2026-12-04-multi-provider-ai\README.md
+  name claude models only. Only gemini takes images: a type with "images": true may name gemini models only. Plan: D:\projects\plans\2026-12-04-multi-provider-ai\README.md
 #>
 
 $script:Providers = @('claude', 'codex', 'gemini', 'ollama')
@@ -31,19 +31,19 @@ $script:ProviderModelPatterns = @{
 # model needs a line here and a -BinOnly reinstall.
 $script:CodexModels = @('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol',
     'gpt-6-luna', 'gpt-5.6-luna')
-# The gemini models a type may name: the Gemini CLI's own model list (VALID_GEMINI_MODELS in Gemini CLI
-# 0.70.0, 2026-12-04, without the -customtools and Gemma entries) plus the 2.5 flash models it still routes
-# to. gemini-2.5-flash is the default (providers.gemini.defaultModel; gemini:@default in a type). A new
-# model needs a line here and a -BinOnly reinstall.
-$script:GeminiModels = @('gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro', 'gemini-3-flash', 'gemini-3.5-flash',
-    'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3-pro-preview',
-    'gemini-3.1-pro-preview')
-$script:ProviderNeedsLauncher = @{ claude = $true; codex = $true; gemini = $true; ollama = $false }
+# The gemini models a type may name: Gemini API models with a free tier that take text and images
+# (Google AI Studio pricing and models pages, 2026-12-05; gemini-2.5-flash and -pro are deprecated there).
+# gemini-3.5-flash-lite is the default (stable, free tier, image input; providers.gemini.defaultModel,
+# gemini:@default in a type). A new model needs a line here and a -BinOnly reinstall.
+$script:GeminiModels = @('gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash',
+    'gemini-3-flash-preview', 'gemini-2.5-flash-lite')
+# Providers started as a process under the reduced token; ollama and gemini are HTTP calls.
+$script:ProviderNeedsLauncher = @{ claude = $true; codex = $true; gemini = $false; ollama = $false }
 # Defaults for anything config.json's providers block leaves out. dailyRuns 0 = no provider cap.
 $script:ProviderDefaults = @{
     claude = [ordered]@{ enabled = $true; dailyRuns = 0 }
     codex  = [ordered]@{ enabled = $false; dailyRuns = 20; exe = ''; home = ''; defaultModel = 'gpt-6.2-sol'; effort = 'low' }
-    gemini = [ordered]@{ enabled = $false; dailyRuns = 20; exe = ''; script = ''; home = ''; defaultModel = 'gemini-2.5-flash' }
+    gemini = [ordered]@{ enabled = $false; dailyRuns = 20; keyFile = ''; defaultModel = 'gemini-3.5-flash-lite' }
     ollama = [ordered]@{ enabled = $false; dailyRuns = 50; baseUrl = ''; numCtx = 8192; keepAlive = '5m' }
 }
 $script:MaxModelChoices = 4
@@ -98,7 +98,7 @@ function Test-ModelSpec {
     }
     if ($x.Provider -eq 'gemini') {
         if ($x.Model -ceq '@default' -or $script:GeminiModels -ccontains $x.Model) { return '' }
-        return "'$Spec' is not a gemini model the Gemini CLI offers ($($script:GeminiModels -join ', '), or gemini:@default)"
+        return "'$Spec' is not a gemini model on the runner's list ($($script:GeminiModels -join ', '), or gemini:@default)"
     }
     if ($x.Model -cnotmatch $script:ProviderModelPatterns[$x.Provider]) { return "'$Spec' is not a valid $($x.Provider) model" }
     return ''
@@ -120,7 +120,7 @@ function Get-ModelChoices {
 
 # Problems with a type's models block (all verdicts), for Test-TypeDefinition.
 function Get-ModelsProblems {
-    param($Models, [string[]]$Verdicts, [bool]$HasTools)
+    param($Models, [string[]]$Verdicts, [bool]$HasTools, [bool]$HasImages = $false)
     $p = @()
     foreach ($v in $Verdicts) {
         if (-not ($Models.PSObject.Properties.Name -contains $v)) { $p += "models.$v is missing (use null to skip)"; continue }
@@ -133,6 +133,7 @@ function Get-ModelsProblems {
             $x = ConvertTo-ModelSpec $c
             if ($v -eq 'hold' -and $x.Provider -eq 'claude') { $p += 'models.hold must be null or name only non-claude models (the plan budget holds claude)' }
             if ($HasTools -and $x.Provider -ne 'claude') { $p += "models.$v '$c': only claude can run a type with tools (no safe tool mapping for $($x.Provider) yet)" }
+            if ($HasImages -and $x.Provider -ne 'gemini') { $p += "models.$v '$c': only gemini can run a type with images" }
         }
     }
     return $p
@@ -233,12 +234,9 @@ function Test-ProviderConfig {
             if (@('low', 'medium', 'high') -notcontains "$($s.effort)") { $p += 'providers.codex.effort must be low, medium or high' }
         }
         if ($n -eq 'gemini') {
-            $exe = "$($s.exe)"
-            if ($exe -and ($exe -notmatch '^[A-Za-z]:\\' -or $exe -notmatch '(?i)\\node\.exe$')) { $p += 'providers.gemini.exe must be an absolute path to node.exe' }
-            $sc = "$($s.script)"
-            if ($sc -and ($sc -notmatch '^[A-Za-z]:\\' -or $sc -notmatch '(?i)\.js$')) { $p += 'providers.gemini.script must be an absolute path to the Gemini CLI''s gemini.js (not the npm .cmd shim)' }
-            $hm = "$($s.home)"
-            if ($hm -and $hm -notmatch '^[A-Za-z]:\\') { $p += 'providers.gemini.home must be an absolute path' }
+            $kf = "$($s.keyFile)"
+            if ($kf -and $kf -notmatch '^[A-Za-z]:\\') { $p += 'providers.gemini.keyFile must be an absolute path (empty = <Root>\secrets\gemini-key.dat)' }
+            foreach ($old in 'exe', 'script', 'home') { if ($s.PSObject.Properties.Name -contains $old) { $p += "providers.gemini.$old belongs to the retired Gemini CLI adapter: remove it" } }
             if ($script:GeminiModels -cnotcontains "$($s.defaultModel)") { $p += "providers.gemini.defaultModel must be one of $($script:GeminiModels -join ', ')" }
         }
     }
@@ -406,139 +404,164 @@ function Get-CodexStatus {
 }
 
 # ---------------------------------------------------------------------------------------------------
-# gemini (Google's Gemini CLI on Ve's Google account, "Login with Google"; no API key). Disabled by
-# default; never gets private data (see $script:NeverPrivateProviders). Checked against Gemini CLI 0.70.0
-# (2026-12-04). The CLI is a Node script, so the runner starts node.exe <gemini.js> under the reduced token.
-#
-# Per run: a fresh GEMINI_CLI_HOME inside the run's work dir holding only the runner's settings.json
-# (below) and a copy of Ve's oauth_creds.json from providers.gemini.home, an empty working dir, the type
-# prompt as the whole system prompt (GEMINI_SYSTEM_MD), the framed input on stdin, `-o json`. Tools: the
-# admin-tier policy gemini-policy.toml (bin\, elevated-only) denies every tool, built-in or MCP, so the
-# model is not even offered one; any tool call in the stats still refuses the run. The work dir (session
-# files and the creds copy included) is deleted after the run, so nothing of the job stays in a home.
+# gemini (the Gemini API, generativelanguage.googleapis.com, on Ve's free-tier Google AI Studio key).
+# Disabled by default; never gets private data (see $script:NeverPrivateProviders). One HTTPS call per
+# run (models/<m>:generateContent) from the runner's own process, like ollama: no CLI, no agent, so no
+# tool surface. The request declares no tools and no tool config; a reply holding a functionCall (or any
+# other part that is not text) refuses the run. The key is DPAPI-encrypted in a file only Ve, SYSTEM and
+# Administrators can read (gemini-key.ps1). It goes only in the x-goog-api-key header: never in a URL, an
+# environment variable, a command line, a log line, a result or an error.
 
-# Where `npm i -g @google/gemini-cli` puts the CLI's entry script under the user's profile, and the
-# default runner home (the sign-in lives in <home>\.gemini\oauth_creds.json; Ve's own ~\.gemini is never used).
-$script:GeminiDefaultScript = 'AppData\Roaming\npm\node_modules\@google\gemini-cli\bundle\gemini.js'
-$script:GeminiDefaultHome = '.gemini-runner'
-$script:GeminiPolicyFile = 'gemini-policy.toml'
-# Appended by the CLI after stdin (-p): a fixed line, never job data.
-$script:GeminiPromptLine = 'Answer the data above exactly as the system instructions say: reply with the JSON object only, no prose, no code fence.'
-# Removed from the CLI's environment (API keys, Vertex/ADC/gateway switches, sandbox and telemetry
-# overrides, Node code injection); the runner then sets only its own GEMINI_* values.
-$script:GeminiEnvScrub = '^(GEMINI_|GOOGLE_|GCLOUD_|CLOUDSDK_|OTEL_|CLOUD_SHELL$|NODE_OPTIONS$|NODE_PATH$|SANDBOX$|SEATBELT_PROFILE$|DEBUG$|DEBUG_MODE$|NO_BROWSER$)'
-# The runner's settings.json (user tier of the per-run home). ASCII, fixed. Login with Google only; no
-# telemetry or usage statistics; no extensions, MCP servers, skills, hooks, agents, memory, context files,
-# checkpoints or auto-update; YOLO and "always allow" off; .env files outside the home ignored.
-$script:GeminiSettingsJson = @'
-{
-  "general": {
-    "enableAutoUpdate": false,
-    "enableAutoUpdateNotification": false,
-    "enableNotifications": false,
-    "defaultApprovalMode": "default",
-    "checkpointing": { "enabled": false },
-    "plan": { "modelRouting": false }
-  },
-  "privacy": { "usageStatisticsEnabled": false },
-  "telemetry": { "enabled": false, "logPrompts": false },
-  "security": {
-    "auth": { "selectedType": "oauth-personal", "enforcedType": "oauth-personal" },
-    "folderTrust": { "enabled": true },
-    "disableYoloMode": true,
-    "disableAlwaysAllow": true,
-    "enablePermanentToolApproval": false,
-    "autoAddToPolicyByDefault": false,
-    "blockGitExtensions": true
-  },
-  "admin": {
-    "secureModeEnabled": true,
-    "extensions": { "enabled": false },
-    "mcp": { "enabled": false },
-    "skills": { "enabled": false }
-  },
-  "advanced": { "ignoreLocalEnv": true },
-  "skills": { "enabled": false },
-  "hooksConfig": { "enabled": false },
-  "mcpServers": {},
-  "mcp": { "allowed": ["__none__"] },
-  "tools": { "sandbox": false },
-  "context": { "fileName": ["RUNNER-NO-CONTEXT.md"], "includeDirectoryTree": false, "loadMemoryFromIncludeDirectories": false },
-  "model": { "maxSessionTurns": 3, "skipNextSpeakerCheck": true },
-  "experimental": { "enableAgents": false, "autoMemory": false, "extensionManagement": false }
-}
-'@
+$script:GeminiApiBase = 'https://generativelanguage.googleapis.com'
+# Relative to the runner root when providers.gemini.keyFile is empty.
+$script:GeminiKeyFileDefault = 'secrets\gemini-key.dat'
+# DPAPI optional entropy: domain separation only (public; the machine key and the file ACL protect the key).
+$script:GeminiKeyEntropy = 'commons-ai-runner/gemini-key/v1'
+$script:GeminiKeyPattern = '^[A-Za-z0-9_-]{30,128}$'
+$script:GeminiMaxResponseBytes = 2MB
+# Images (v2 run files of a type with "images": true; gemini models only).
+$script:ImageMaxCount = 4
+$script:ImageMaxBytes = 4MB
+$script:ImageMaxTotalBytes = 12MB
+$script:ImageMimeTypes = @('image/png', 'image/jpeg', 'image/webp')
+# The longest run file an image type may have: 12 MB of images as base64 (16 MB) plus the text fields.
+$script:ImageRunFileMaxChars = 17000000
 
-# node.exe: providers.gemini.exe, or %ProgramFiles%\nodejs\node.exe.
-function Get-GeminiExe {
-    param($Settings, [string]$ProgramFiles = $env:ProgramFiles)
-    if ("$($Settings.exe)") { return "$($Settings.exe)" }
-    if (-not $ProgramFiles) { return '' }
-    return ($ProgramFiles.TrimEnd('\') + '\nodejs\node.exe')
-}
-# gemini.js: providers.gemini.script, or the npm global install under USERPROFILE.
-function Get-GeminiScript {
-    param($Settings, [string]$UserProfile = $env:USERPROFILE)
-    if ("$($Settings.script)") { return "$($Settings.script)" }
-    if (-not $UserProfile) { return '' }
-    return ($UserProfile.TrimEnd('\') + '\' + $script:GeminiDefaultScript)
-}
-# The runner's Gemini home (GEMINI_CLI_HOME for the sign-in): providers.gemini.home, or %USERPROFILE%\.gemini-runner.
-function Get-GeminiHome {
-    param($Settings, [string]$UserProfile = $env:USERPROFILE)
-    if ("$($Settings.home)") { return "$($Settings.home)" }
-    if (-not $UserProfile) { return '' }
-    return ($UserProfile.TrimEnd('\') + '\' + $script:GeminiDefaultHome)
+# The key file: providers.gemini.keyFile, or <Root>\secrets\gemini-key.dat.
+function Get-GeminiKeyFile {
+    param($Settings, [string]$Root)
+    if ("$($Settings.keyFile)") { return "$($Settings.keyFile)" }
+    if (-not $Root) { return '' }
+    return ($Root.TrimEnd('\') + '\' + $script:GeminiKeyFileDefault)
 }
 
-# The exact gemini arguments (after gemini.js). Prompt and input come on stdin; -p only adds the fixed line.
-# --skip-trust trusts the run's own empty working dir (headless refuses an untrusted one); the deny-all
-# admin policy, `-e none` and an MCP allowlist naming no server are flags, so no settings file can undo them.
-function Get-GeminiArgs {
-    param([string]$Model, [string]$PolicyPath, [string[]]$Tools = @())
-    if (@($Tools | Where-Object { $_ }).Count -gt 0) { throw 'gemini runs tool-less types only' }
-    return , @('-p', $script:GeminiPromptLine, '--output-format', 'json', '--model', $Model, '--skip-trust',
-        '--approval-mode', 'default', '--extensions', 'none', '--allowed-mcp-server-names', '__none__', '--admin-policy', $PolicyPath)
+function Get-GeminiEntropy { return [Text.Encoding]::UTF8.GetBytes($script:GeminiKeyEntropy) }
+
+# The key -> the DPAPI blob stored in the key file. LocalMachine scope: the runner's tasks log on with S4U
+# (no password), so a CurrentUser blob would depend on a cached master key from an interactive logon of
+# Ve's. The blob is useless off this machine; on it, the file's ACL (Ve, SYSTEM, Administrators) guards it.
+function Protect-GeminiKey {
+    param([string]$Key)
+    if ($Key -notmatch $script:GeminiKeyPattern) { throw 'that does not look like a Gemini API key' }
+    Add-Type -AssemblyName System.Security
+    return [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($Key), (Get-GeminiEntropy), [Security.Cryptography.DataProtectionScope]::LocalMachine)
 }
 
-# 'ok' (a Login with Google token with a refresh token), 'not_oauth' (service-account / ADC credentials:
-# refused, as codex's API key) or 'not_logged_in', from <home>\.gemini\oauth_creds.json. Never returns a value.
-function Test-GeminiAuth {
-    param([AllowNull()][AllowEmptyString()][string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return 'not_logged_in' }
-    try { $j = $Text.TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { return 'not_logged_in' }
-    if ($null -eq $j -or $j.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { return 'not_logged_in' }
-    $names = @($j.PSObject.Properties.Name)
-    if ($names -contains 'type' -and "$($j.type)" -ne 'authorized_user') { return 'not_oauth' }
-    if ($names -contains 'private_key' -or $names -contains 'client_email') { return 'not_oauth' }
-    if (-not ($names -contains 'refresh_token') -or [string]::IsNullOrWhiteSpace("$($j.refresh_token)")) { return 'not_logged_in' }
-    return 'ok'
+# The blob -> the key, or throws (never with the key in the message).
+function Unprotect-GeminiKey {
+    param([byte[]]$Blob)
+    Add-Type -AssemblyName System.Security
+    $b = [Security.Cryptography.ProtectedData]::Unprotect($Blob, (Get-GeminiEntropy), [Security.Cryptography.DataProtectionScope]::LocalMachine)
+    $k = [Text.Encoding]::UTF8.GetString($b)
+    [Array]::Clear($b, 0, $b.Length)
+    if ($k -notmatch $script:GeminiKeyPattern) { throw 'decrypted value is not a key' }
+    return $k
 }
 
-# Every .env file the CLI could load for a working dir: <dir>\.env and <dir>\.gemini\.env for the dir and
-# each parent up to the drive root. Any that exists refuses the run (it could carry GEMINI_API_KEY).
-function Get-GeminiEnvFileCandidates {
-    param([string]$WorkDir)
-    $out = @()
-    $d = $WorkDir.TrimEnd('\')
-    while ($d) {
-        $out += "$d\.env"; $out += "$d\.gemini\.env"
-        $i = $d.LastIndexOf('\')
-        if ($i -lt 0) { break }
-        $d = $d.Substring(0, $i)
+# '' when the key file's owner and every Allow entry are SYSTEM, Administrators or the runner's own user,
+# else the first reason. Entries in Get-PolicyAclProblem's shape.
+function Get-KeyFileAclProblem {
+    param([string]$Owner, [AllowEmptyCollection()][object[]]$Entries, [string]$UserSid)
+    $ok = @('S-1-5-18', 'S-1-5-32-544', $UserSid) | Where-Object { $_ }
+    if ($ok -notcontains $Owner) { return "owner $Owner is not the runner user, SYSTEM or Administrators" }
+    foreach ($e in @($Entries | Where-Object { $null -ne $_ })) {
+        if (-not $e.Allow -or $e.InheritOnly) { continue }
+        if ($ok -notcontains "$($e.Sid)") { return "$($e.Sid) has access" }
     }
-    return $out
+    return ''
 }
 
-# The whole system prompt for a gemini run: the type's prompt, then the output contract (Gemini CLI has
-# no output-schema flag, so the schema goes in words; the runner still checks the reply's keys). Any
-# type written for claude's structured output works unchanged.
+# @{ Key; Problem; Detail }. Problem: '' | gemini_no_key | gemini_key_acl | gemini_key_unreadable.
+# -CheckAcl $false is for tests only (run-job.ps1 -Direct).
+function Read-GeminiKey {
+    param([string]$Path, [bool]$CheckAcl = $true, [string]$UserSid = '')
+    $r = @{ Key = $null; Problem = ''; Detail = '' }
+    try {
+        if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { $r.Problem = 'gemini_no_key'; return $r }
+        if ($CheckAcl) {
+            $item = Get-Item -LiteralPath $Path -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $r.Problem = 'gemini_key_acl'; $r.Detail = 'the key file is a reparse point'; return $r }
+            if (-not $UserSid) { $UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+            $a = Get-PathAclEntries $Path
+            $why = Get-KeyFileAclProblem $a.Owner $a.Entries $UserSid
+            if ($why) { $r.Problem = 'gemini_key_acl'; $r.Detail = $why; return $r }
+        }
+        $r.Key = Unprotect-GeminiKey ([IO.File]::ReadAllBytes($Path))
+        return $r
+    } catch {
+        $r.Key = $null; $r.Problem = 'gemini_key_unreadable'; $r.Detail = "$($_.Exception.GetType().Name)"
+        return $r
+    }
+}
+
+# '' when the bytes start with the signature of the declared type, else 'mismatch'.
+function Test-ImageMagic {
+    param([byte[]]$Bytes, [string]$MimeType)
+    $b = $Bytes
+    switch ($MimeType) {
+        'image/png' { if ($b.Length -ge 8 -and $b[0] -eq 0x89 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E -and $b[3] -eq 0x47 -and $b[4] -eq 0x0D -and $b[5] -eq 0x0A -and $b[6] -eq 0x1A -and $b[7] -eq 0x0A) { return '' } }
+        'image/jpeg' { if ($b.Length -ge 3 -and $b[0] -eq 0xFF -and $b[1] -eq 0xD8 -and $b[2] -eq 0xFF) { return '' } }
+        'image/webp' { if ($b.Length -ge 12 -and $b[0] -eq 0x52 -and $b[1] -eq 0x49 -and $b[2] -eq 0x46 -and $b[3] -eq 0x46 -and $b[8] -eq 0x57 -and $b[9] -eq 0x45 -and $b[10] -eq 0x42 -and $b[11] -eq 0x50) { return '' } }
+    }
+    return 'mismatch'
+}
+
+# A run file's `images` -> @{ Ok; Reason; Images = @(@{ mimeType; data; bytes }) }. Each image is
+# { "mimeType": "image/png" | "image/jpeg" | "image/webp", "data": "<base64>" }: at most 4, each at most
+# 4 MB decoded, 12 MB in all, and the bytes must start with the declared type's signature.
+function ConvertTo-RunImages {
+    param($Value)
+    $bad = { param($why) return @{ Ok = $false; Reason = $why; Images = @() } }
+    if ($null -eq $Value) { return @{ Ok = $true; Reason = ''; Images = @() } }
+    if ($Value -isnot [array]) { return (& $bad 'images must be a list') }
+    $list = @($Value)
+    if ($list.Count -gt $script:ImageMaxCount) { return (& $bad "images: at most $($script:ImageMaxCount)") }
+    $out = @(); $total = 0; $i = 0
+    $maxB64 = [int]([Math]::Ceiling($script:ImageMaxBytes / 3.0) * 4)
+    foreach ($im in $list) {
+        $i++
+        if ($null -eq $im -or $im.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { return (& $bad "image $i is not an object") }
+        $mt = "$($im.mimeType)".ToLowerInvariant()
+        if ($script:ImageMimeTypes -cnotcontains $mt) { return (& $bad "image $i type must be png, jpeg or webp") }
+        if ($im.data -isnot [string] -or $im.data.Length -lt 4) { return (& $bad "image $i has no data") }
+        if ($im.data.Length -gt $maxB64) { return (& $bad "image $i is over 4 MB") }
+        if ($im.data -notmatch '^[A-Za-z0-9+/]+={0,2}$') { return (& $bad "image $i data is not base64") }
+        try { $bytes = [Convert]::FromBase64String($im.data) } catch { return (& $bad "image $i data is not base64") }
+        if ($bytes.Length -gt $script:ImageMaxBytes) { return (& $bad "image $i is over 4 MB") }
+        $total += $bytes.Length
+        if ($total -gt $script:ImageMaxTotalBytes) { return (& $bad 'images are over 12 MB in all') }
+        if (Test-ImageMagic $bytes $mt) { return (& $bad "image $i is not a $mt") }
+        $out += @{ mimeType = $mt; data = "$($im.data)"; bytes = $bytes.Length }
+    }
+    return @{ Ok = $true; Reason = ''; Images = $out }
+}
+
+# The whole system instruction for a gemini run: the type's prompt, then the output contract (the type's
+# schema in words; responseMimeType makes the reply JSON, and the runner still checks the reply's keys).
+# Any type written for claude's structured output works unchanged.
 function New-GeminiSystemPrompt {
     param([string]$SystemPrompt, [string]$SchemaJson)
     return ($SystemPrompt.TrimEnd() + "`n`n---`n`nOutput: reply with exactly one JSON object that matches this JSON Schema, and nothing else (no prose, no code fence). Where these instructions say structured output, they mean this JSON object.`n`n" + $SchemaJson.Trim() + "`n")
 }
 
-# The model's text without one surrounding ``` fence (Gemini has no output-schema flag).
+# The generateContent body: system instruction, one user turn (the framed input, then each image as
+# inlineData), JSON output. No tools, no toolConfig, no cached content: nothing the model could call.
+# Built by hand around the base64 (already validated, so it needs no escaping) to keep large bodies cheap.
+function New-GeminiBody {
+    param([string]$SystemPrompt, [string]$InputText, [AllowEmptyCollection()][object[]]$Images = @())
+    $sys = ConvertTo-Json -InputObject $SystemPrompt -Compress
+    $txt = ConvertTo-Json -InputObject $InputText -Compress
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('{"systemInstruction":{"parts":[{"text":').Append($sys).Append('}]},"contents":[{"role":"user","parts":[{"text":').Append($txt).Append('}')
+    foreach ($im in @($Images | Where-Object { $null -ne $_ })) {
+        if ($script:ImageMimeTypes -cnotcontains "$($im.mimeType)" -or "$($im.data)" -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'image not validated' }
+        [void]$sb.Append(',{"inlineData":{"mimeType":"').Append($im.mimeType).Append('","data":"').Append($im.data).Append('"}}')
+    }
+    [void]$sb.Append(']}],"generationConfig":{"responseMimeType":"application/json","candidateCount":1}}')
+    return $sb.ToString()
+}
+
+# The model's text without one surrounding ``` fence.
 function Remove-GeminiFence {
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ($null -eq $Text) { return $null }
@@ -547,63 +570,91 @@ function Remove-GeminiFence {
     return $t
 }
 
-# A finished gemini process -> @{ Status; Text; Warnings; Usage; Model; Turns }. Any tool call, or any
-# policy-file problem (the deny-all policy might not have loaded), refuses the run. Sign-in and quota
-# problems are provider_unavailable, so the next candidate can run.
-function Read-GeminiOutput {
-    param([AllowNull()][AllowEmptyString()][string]$StdOut, [AllowNull()][AllowEmptyString()][string]$StdErr = '',
-        $ExitCode = $null, [bool]$TimedOut = $false, [bool]$Cancelled = $false)
+# A solid-colour square PNG as base64 (the image self-tests: install-runner.ps1 -SelfTest, gemini-key.ps1 -Check).
+function New-SolidColourPng {
+    param([string]$Colour = 'Red', [int]$Size = 32)
+    Add-Type -AssemblyName System.Drawing
+    $bmp = New-Object System.Drawing.Bitmap($Size, $Size)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $ms = New-Object IO.MemoryStream
+    try {
+        $g.Clear([System.Drawing.Color]::FromName($Colour))
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        return [Convert]::ToBase64String($ms.ToArray())
+    } finally { $g.Dispose(); $bmp.Dispose(); $ms.Dispose() }
+}
+
+# '' when a gemini base URL may receive the key: the Gemini API itself, or (tests only, -AllowLoopback)
+# http(s) on loopback.
+function Test-GeminiBaseUrl {
+    param([AllowNull()][AllowEmptyString()][string]$Url, [bool]$AllowLoopback = $false)
+    if ($Url -ceq $script:GeminiApiBase) { return '' }
+    $u = $null
+    if ($AllowLoopback -and [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u) -and @('http', 'https') -contains $u.Scheme -and
+        $u.AbsolutePath -eq '/' -and -not $u.UserInfo) {
+        $ip = $null
+        if ([Net.IPAddress]::TryParse($u.Host.Trim('[', ']'), [ref]$ip) -and [Net.IPAddress]::IsLoopback($ip)) { return '' }
+    }
+    return 'the gemini base URL must be the Gemini API'
+}
+
+# A generateContent reply -> @{ Status; Text; Usage; Model; Warnings; Turns }. Never reads or returns the
+# key; error bodies are reduced to a fixed warning code.
+function Read-GeminiReply {
+    param([int]$StatusCode, [AllowNull()][AllowEmptyString()][string]$Body)
     $u = @{ inputTokens = 0; outputTokens = 0; cachedInputTokens = 0 }
-    $r = @{ Status = 'runner_failed'; Text = $null; Warnings = @(); Usage = $u; Model = $null; Turns = 0 }
-    $out = "$StdOut"; $err = "$StdErr"
-    $login = '(?i)(auth method|authenticat|log ?in|sign ?in|oauth|credential|401|unauthori[sz]ed|invalid_grant|expired|re-?auth)'
-    $limit = '(?i)(quota|rate ?limit|429|resource_exhausted|resource has been exhausted|too many requests|usage limit)'
-    if ($Cancelled) { $r.Status = 'cancelled'; return $r }
-    if ($TimedOut) {
-        # Stuck at the browser sign-in prompt (expired sign-in): unavailable, not a slow model.
-        if ($out -match '(?i)authentication page') { $r.Status = 'provider_unavailable'; $r.Warnings = @('gemini_not_logged_in'); return $r }
-        $r.Status = 'timeout'; return $r
-    }
-    if ($err -match '(?i)policy file (error|warning)|skipping (system |admin )?polic') { $r.Status = 'runner_misconfigured'; $r.Warnings = @('gemini_policy'); return $r }
+    $r = @{ Status = 'runner_failed'; Text = $null; Usage = $u; Model = $null; Warnings = @(); Turns = 0 }
     $j = $null
-    $m = [regex]::Match($out, '(?m)^\{')
-    if ($m.Success) { try { $j = $out.Substring($m.Index) | ConvertFrom-Json } catch { $j = $null } }
+    try { $j = "$Body" | ConvertFrom-Json } catch { $j = $null }
     if ($null -ne $j -and $j.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { $j = $null }
-    if ($null -ne $j -and $null -ne $j.stats) {
-        $calls = 0
-        if ($null -ne $j.stats.tools -and $null -ne $j.stats.tools.totalCalls) { $calls = [int]$j.stats.tools.totalCalls }
-        if ($calls -gt 0) {
-            $names = @()
-            if ($null -ne $j.stats.tools.byName) { $names = @($j.stats.tools.byName.PSObject.Properties.Name | ForEach-Object { $_ -replace '[^A-Za-z0-9_.-]', '' } | Where-Object { $_ }) }
-            if ($names.Count -eq 0) { $names = @('unknown') }
-            $r.Status = 'runner_misconfigured'; $r.Warnings = @($names | ForEach-Object { "gemini_tool:$_" }); return $r
+    if ($StatusCode -lt 200 -or $StatusCode -ge 300) {
+        $status = ''; $reasons = @()
+        if ($null -ne $j -and $null -ne $j.error) {
+            $status = "$($j.error.status)"
+            foreach ($d in @($j.error.details)) { if ($null -ne $d -and $d.reason) { $reasons += "$($d.reason)" } }
         }
-        $best = -1
-        if ($null -ne $j.stats.models) {
-            foreach ($p in $j.stats.models.PSObject.Properties) {
-                $mv = $p.Value; $req = 0
-                if ($null -ne $mv.api -and $null -ne $mv.api.totalRequests) { $req = [int]$mv.api.totalRequests }
-                if ($null -ne $mv.tokens) {
-                    $u.inputTokens += [int]$mv.tokens.prompt; $u.outputTokens += [int]$mv.tokens.candidates; $u.cachedInputTokens += [int]$mv.tokens.cached
-                }
-                $r.Turns += $req
-                if ($req -gt $best) { $best = $req; $r.Model = "$($p.Name)" }
-            }
-        }
-    }
-    $hasError = ($null -eq $j) -or ($null -ne $j.error)
-    if ($hasError) {
-        $why = ''
-        if ($null -ne $j -and $null -ne $j.error) { $why = "$($j.error.type) $($j.error.message) code $($j.error.code)" }
-        $why = "$why $err $(if ($m.Success) { $out.Substring(0, $m.Index) } else { $out })"
-        if ($why -match $limit) { $r.Status = 'provider_unavailable'; $r.Warnings = @('gemini_limit'); return $r }
-        if ($why -match $login -or "$ExitCode" -eq '41' -or ($null -ne $j -and "$($j.error.code)" -eq '41')) { $r.Status = 'provider_unavailable'; $r.Warnings = @('gemini_not_logged_in'); return $r }
-        if ("$ExitCode" -eq '53') { $r.Warnings = @('gemini_turn_limit') }
+        $unavail = { param($w) $r.Status = 'provider_unavailable'; $r.Warnings = @($w); return $r }
+        if ($StatusCode -eq 429 -or $status -eq 'RESOURCE_EXHAUSTED') { return (& $unavail 'gemini_limit') }
+        if ($StatusCode -eq 400 -and ($reasons -contains 'API_KEY_INVALID' -or $reasons -contains 'API_KEY_EXPIRED')) { return (& $unavail 'gemini_key_invalid') }
+        if ($StatusCode -eq 401 -or $StatusCode -eq 403) { return (& $unavail 'gemini_key_rejected') }
+        if ($StatusCode -eq 404) { return (& $unavail 'gemini_model_missing') }
+        if ($StatusCode -eq 400 -and $status -eq 'FAILED_PRECONDITION') { return (& $unavail 'gemini_not_available') }
+        if ($StatusCode -eq 503) { return (& $unavail 'gemini_overloaded') }
+        $r.Warnings = @("gemini_http_$StatusCode")
         return $r
     }
-    $text = Remove-GeminiFence "$($j.response)"
-    if ([string]::IsNullOrWhiteSpace($text)) { $r.Status = 'invalid_output'; return $r }
-    $r.Status = 'ok'; $r.Text = $text
+    if ($null -eq $j) { return $r }
+    $r.Turns = 1
+    if ($j.modelVersion) { $r.Model = "$($j.modelVersion)" }
+    $um = $j.usageMetadata
+    if ($null -ne $um) {
+        $u.inputTokens = [int]$um.promptTokenCount
+        $u.outputTokens = [int]$um.candidatesTokenCount + [int]$um.thoughtsTokenCount
+        $u.cachedInputTokens = [int]$um.cachedContentTokenCount
+    }
+    if ($null -ne $j.promptFeedback -and $j.promptFeedback.blockReason) { $r.Warnings = @("gemini_blocked:$("$($j.promptFeedback.blockReason)" -replace '[^A-Z_]', '')"); return $r }
+    $cand = @($j.candidates | Where-Object { $null -ne $_ }) | Select-Object -First 1
+    if ($null -eq $cand) { $r.Status = 'invalid_output'; return $r }
+    $texts = @(); $odd = @()
+    foreach ($part in @($cand.content.parts | Where-Object { $null -ne $_ })) {
+        $names = @($part.PSObject.Properties.Name | Where-Object { @('text', 'thought', 'thoughtSignature') -notcontains $_ })
+        foreach ($n in $names) { $k = ($n -replace '[^A-Za-z]', ''); if ($odd -notcontains $k) { $odd += $k } }
+        if ($names.Count -eq 0 -and $part.thought -ne $true -and $null -ne $part.text) { $texts += "$($part.text)" }
+    }
+    if ($odd.Count -gt 0) {
+        # functionCall, executableCode, codeExecutionResult, ...: the model tried to use something.
+        $r.Status = 'runner_misconfigured'
+        $r.Warnings = @($odd | ForEach-Object { if (@('functionCall', 'functionResponse', 'executableCode', 'codeExecutionResult', 'toolCall') -contains $_) { "gemini_tool:$_" } else { "gemini_part:$_" } })
+        return $r
+    }
+    $finish = "$($cand.finishReason)" -replace '[^A-Z_]', ''
+    $w = @(); if ($finish -eq 'MAX_TOKENS') { $w += 'gemini_truncated' }
+    $text = Remove-GeminiFence ($texts -join '')
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        if ($finish -and @('STOP', 'MAX_TOKENS') -notcontains $finish) { $r.Warnings = @("gemini_blocked:$finish"); return $r }
+        $r.Status = 'invalid_output'; $r.Warnings = $w; return $r
+    }
+    $r.Status = 'ok'; $r.Text = $text; $r.Warnings = $w
     return $r
 }
 
@@ -621,23 +672,26 @@ function New-OllamaBody {
     return (ConvertTo-Json -InputObject $o -Depth 40 -Compress)
 }
 
-# POSTs the body to <BaseUrl>/api/chat with no proxy and no redirects. Polls every 250 ms for the
-# cancel marker and the deadline. Returns @{ StatusCode; Body; TimedOut; Cancelled; Unreachable }.
-function Invoke-OllamaChat {
-    param([string]$BaseUrl, [string]$Body, [int]$TimeoutSec = 120, [string]$CancelPath = '')
-    $r = @{ StatusCode = 0; Body = ''; TimedOut = $false; Cancelled = $false; Unreachable = $false }
-    $why = Test-OllamaBaseUrl $BaseUrl
-    if ($why) { throw "ollama $why" }
+# POSTs a JSON body to a URL with no proxy and no redirects, with extra request headers (values never
+# logged). Polls every 250 ms for the cancel marker and the deadline; a reply over MaxResponseBytes is
+# not read. Returns @{ StatusCode; Body; TimedOut; Cancelled; Unreachable; TooLarge }.
+function Invoke-RunnerHttpPost {
+    param([string]$Url, [string]$Body, [hashtable]$Headers = @{}, [int]$TimeoutSec = 120, [string]$CancelPath = '', [long]$MaxResponseBytes = 4MB)
+    $r = @{ StatusCode = 0; Body = ''; TimedOut = $false; Cancelled = $false; Unreachable = $false; TooLarge = $false }
     Add-Type -AssemblyName System.Net.Http
+    # Windows PowerShell 5.1 (.NET Framework) may not offer TLS 1.2 by default.
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
     $handler = New-Object System.Net.Http.HttpClientHandler
     $handler.UseProxy = $false; $handler.AllowAutoRedirect = $false
     $client = New-Object System.Net.Http.HttpClient($handler)
     $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
-    $client.MaxResponseContentBufferSize = 4MB
+    $client.MaxResponseContentBufferSize = $MaxResponseBytes
     $cts = New-Object Threading.CancellationTokenSource
     try {
-        $content = New-Object System.Net.Http.StringContent($Body, [Text.Encoding]::UTF8, 'application/json')
-        $task = $client.PostAsync($BaseUrl.TrimEnd('/') + '/api/chat', $content, $cts.Token)
+        $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $Url)
+        foreach ($k in $Headers.Keys) { [void]$req.Headers.TryAddWithoutValidation($k, "$($Headers[$k])") }
+        $req.Content = New-Object System.Net.Http.StringContent($Body, [Text.Encoding]::UTF8, 'application/json')
+        $task = $client.SendAsync($req, $cts.Token)
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         while (-not $task.IsCompleted) {
             Start-Sleep -Milliseconds 250
@@ -646,12 +700,34 @@ function Invoke-OllamaChat {
             if ($r.Cancelled -or $r.TimedOut) { $cts.Cancel(); break }
         }
         if ($r.Cancelled -or $r.TimedOut) { return $r }
-        if ($task.IsFaulted -or $task.IsCanceled) { $r.Unreachable = $true; return $r }
+        if ($task.IsFaulted -or $task.IsCanceled) {
+            $msg = ''; if ($task.Exception) { $msg = "$($task.Exception.GetBaseException().Message)" }
+            if ($msg -match '(?i)buffer size') { $r.TooLarge = $true } else { $r.Unreachable = $true }
+            return $r
+        }
         $resp = $task.Result
         $r.StatusCode = [int]$resp.StatusCode
         $r.Body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         return $r
     } finally { $cts.Dispose(); $client.Dispose() }
+}
+
+# POSTs the body to <BaseUrl>/api/chat (see Invoke-RunnerHttpPost).
+function Invoke-OllamaChat {
+    param([string]$BaseUrl, [string]$Body, [int]$TimeoutSec = 120, [string]$CancelPath = '')
+    $why = Test-OllamaBaseUrl $BaseUrl
+    if ($why) { throw "ollama $why" }
+    return (Invoke-RunnerHttpPost -Url ($BaseUrl.TrimEnd('/') + '/api/chat') -Body $Body -TimeoutSec $TimeoutSec -CancelPath $CancelPath -MaxResponseBytes 4MB)
+}
+
+# POSTs a generateContent body for one model with the key in the x-goog-api-key header (never the URL).
+function Invoke-GeminiGenerate {
+    param([string]$Model, [string]$Key, [string]$Body, [int]$TimeoutSec = 120, [string]$CancelPath = '', [string]$BaseUrl = $script:GeminiApiBase, [bool]$AllowLoopback = $false)
+    $why = Test-GeminiBaseUrl $BaseUrl $AllowLoopback
+    if ($why) { throw $why }
+    if ($Model -notmatch $script:ProviderModelPatterns.gemini) { throw 'bad gemini model name' }
+    $url = $BaseUrl.TrimEnd('/') + '/v1beta/models/' + $Model + ':generateContent'
+    return (Invoke-RunnerHttpPost -Url $url -Body $Body -Headers @{ 'x-goog-api-key' = $Key } -TimeoutSec $TimeoutSec -CancelPath $CancelPath -MaxResponseBytes $script:GeminiMaxResponseBytes)
 }
 
 # An /api/chat reply -> @{ Status; Text; Usage; Model; Warnings }. A missing model is provider_unavailable.

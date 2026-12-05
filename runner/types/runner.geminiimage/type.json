@@ -1,0 +1,30 @@
+{
+  "_readme": "The background lane's gemini image self-test (install-runner.ps1 -SelfTest when gemini is on; gemini-key.ps1 -Check): a generated solid-colour PNG goes to the Gemini API as inlineData and the reply must name its colour. Fake data, no tools, gemini only.",
+  "callers": ["selftest"],
+  "priority": "low",
+  "lane": "background",
+  "models": {
+    "normal": "gemini:@default",
+    "no-opus": "gemini:@default",
+    "unknown": "gemini:@default",
+    "hold": "gemini:@default"
+  },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 2,
+  "maxBudgetUsd": 0.05,
+  "dailyCap": 6,
+  "capGroup": "runner.geminiimage",
+  "tools": [],
+  "sensitivity": "public",
+  "images": true,
+  "input": [
+    {
+      "name": "question",
+      "maxChars": 200,
+      "required": true
+    }
+  ],
+  "requiredKeys": ["colour"],
+  "nonEmptyKeys": ["colour"]
+}

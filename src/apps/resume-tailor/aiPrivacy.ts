@@ -12,7 +12,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-/** Providers the switch covers (claude is always allowed; gemini later, here and in providers.ps1). */
+/** Providers the switch covers (claude is always allowed; gemini never gets private data, see runner/providers.ps1). */
 export const PRIVATE_DATA_PROVIDERS = ["codex", "ollama"] as const;
 export type PrivateDataProvider = (typeof PRIVATE_DATA_PROVIDERS)[number];
 export const isPrivateDataProvider = (p: string): p is PrivateDataProvider =>

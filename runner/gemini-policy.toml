@@ -1,8 +1,0 @@
-# The AI runner's Gemini CLI policy (loaded with --admin-policy, so it sits in the admin tier and beats
-# every user, workspace, extension and default rule). It denies every tool, built-in or MCP. A global deny
-# with no argsPattern removes the tools from what the model is offered at all. Installed to bin\, which
-# only an elevated shell can change. See runner\README.md, "Providers".
-[[rule]]
-toolName = "*"
-decision = "deny"
-priority = 999

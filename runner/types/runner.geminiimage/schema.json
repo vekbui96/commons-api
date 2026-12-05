@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["colour"],
+  "properties": {
+    "colour": {
+      "type": "string",
+      "maxLength": 40
+    }
+  }
+}
