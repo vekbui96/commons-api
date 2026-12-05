@@ -307,7 +307,10 @@ export function parseBatchPatch(body: unknown): Parsed<ProposalDraft> {
 }
 
 /** States the loop may record for a submitted batch (status file, see spool.ts). */
-export const LOOP_STATES = ["picked-up", "planned", "done", "rejected"] as const;
+export const LOOP_STATES = ["picked-up", "planned", "done", "rejected", "failed"] as const;
 export type LoopState = (typeof LOOP_STATES)[number];
+/** Why the loop stopped on a batch (with `rejected` or `failed`): `needs-ve` = Ve has to look. */
+export const LOOP_REASONS = ["needs-ve"] as const;
+export type LoopReason = (typeof LOOP_REASONS)[number];
 /** What the inbox shows for a submitted batch. */
 export type InboxState = "submitted" | LoopState;

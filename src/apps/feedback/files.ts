@@ -14,8 +14,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import path from "node:path";
 import {
   BATCH_ID,
+  LOOP_REASONS,
   LOOP_STATES,
   type BatchKind,
+  type LoopReason,
   type LoopState,
   type Proposal,
   type ScreenshotMeta,
@@ -26,6 +28,8 @@ export const DEFAULT_SPOOL_DIR = "D:\\services\\commons-feedback";
 export const BATCH_SCHEMA = 1;
 export const STATUS_SCHEMA = 1;
 const MAX_STATUS_BYTES = 16 * 1024;
+/** Longest loop note shown (the loop writes up to 200 characters). */
+const NOTE_MAX = 200;
 const REF = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}#\d{1,9}$/;
 
 export class SpoolError extends Error {
@@ -70,6 +74,10 @@ export interface LoopStatus {
   updatedAt: string;
   /** Plan or issue references the loop recorded, `owner/repo#n`. */
   refs: string[];
+  /** Why the loop stopped (`rejected` / `failed`), or null. */
+  reason: LoopReason | null;
+  /** The loop's short note (ids and counts only; printable ASCII, up to 200 chars), or null. */
+  note: string | null;
 }
 
 export function buildBatchFile(
@@ -114,7 +122,17 @@ export function parseLoopStatus(text: string, batchId: string): LoopStatus | nul
     const refs = Array.isArray(o.refs)
       ? o.refs.filter((r): r is string => typeof r === "string" && REF.test(r)).slice(0, 20)
       : [];
-    return { state: o.state as LoopState, updatedAt: o.updatedAt, refs };
+    // Optional extras: an unknown reason or a bad note is dropped, not the whole status.
+    const reason =
+      typeof o.reason === "string" && (LOOP_REASONS as readonly string[]).includes(o.reason)
+        ? (o.reason as LoopReason)
+        : null;
+    let note: string | null = null;
+    if (typeof o.note === "string") {
+      const n = o.note.replace(/[^ -~]/g, " ").trim();
+      note = n ? n.slice(0, NOTE_MAX) : null;
+    }
+    return { state: o.state as LoopState, updatedAt: o.updatedAt, refs, reason, note };
   } catch {
     return null;
   }

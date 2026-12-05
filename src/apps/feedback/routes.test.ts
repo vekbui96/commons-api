@@ -287,6 +287,46 @@ describe("feedback routes", () => {
     );
     expect((await json(await call("GET", "/inbox"))).batches[0].inbox.state).toBe("submitted");
   });
+
+  it("shows failed and rejected batches with the loop's reason and note", async () => {
+    const { call, json, spool } = await setup();
+    const submit = async () => {
+      const id = (await json(await call("POST", "/batches", {}))).batch.id as string;
+      await call("POST", `/batches/${id}/items`, ITEM);
+      await call("POST", `/batches/${id}/submit`);
+      return id;
+    };
+    const failed = await submit();
+    const rejected = await submit();
+    const status = (id: string, extra: Record<string, unknown>) =>
+      writeFileSync(
+        path.join(spool, "status", `${id}.json`),
+        JSON.stringify({ schema: 1, batchId: id, updatedAt: "2026-01-02T03:04:05Z", refs: [], ...extra }),
+      );
+    status(failed, {
+      state: "failed",
+      reason: "needs-ve",
+      note: "planning failed: 2 tries\u0007 " + "x".repeat(300),
+    });
+    status(rejected, { state: "rejected", reason: "something-new", note: 42 });
+
+    const inbox = await json(await call("GET", "/inbox"));
+    expect(inbox.counts).toMatchObject({ submitted: 0, failed: 1, rejected: 1 });
+    type Row = { id: string; inbox: { note: string } };
+    const byId = Object.fromEntries((inbox.batches as Row[]).map((b) => [b.id, b]));
+    const f = byId[failed]!.inbox;
+    expect(f).toMatchObject({ state: "failed", reason: "needs-ve" });
+    expect(f.note.startsWith("planning failed: 2 tries")).toBe(true);
+    expect(f.note).toHaveLength(200);
+    expect(f.note).toMatch(/^[ -~]+$/);
+    // An unknown reason or a non-string note is dropped; the state still counts.
+    expect(byId[rejected]!.inbox).toMatchObject({ state: "rejected", reason: null, note: null });
+    // The batch view carries the same status.
+    expect((await json(await call("GET", `/batches/${failed}`))).batch.inbox).toMatchObject({
+      state: "failed",
+      reason: "needs-ve",
+    });
+  });
 });
 
 const PROPOSAL = {
