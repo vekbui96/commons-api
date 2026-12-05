@@ -120,8 +120,9 @@ Write-Host 'Paste the Gemini API key from Google AI Studio (input is hidden), th
 $sec = Read-Host -AsSecureString 'Gemini API key'
 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
 try {
-    $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim()
-    if ($plain -notmatch $script:GeminiKeyPattern) { throw 'That does not look like a Gemini API key (letters, digits, - and _ only). Nothing was stored.' }
+    $plain = ConvertTo-GeminiKeyInput ([Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr))
+    $problem = Get-GeminiKeyInputProblem $plain
+    if ($problem) { throw "That does not look like a Gemini API key. $problem Nothing was stored." }
     $blob = Protect-GeminiKey $plain
 } finally {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr); $plain = $null; $sec.Dispose()

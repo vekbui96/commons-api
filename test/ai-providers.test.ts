@@ -1302,6 +1302,52 @@ describe.skipIf(!available)("runner/providers.ps1 gemini", { timeout: 30_000 }, 
     });
   });
 
+  it("cleans pasted keys, accepts AQ. and AIza keys, and diagnoses bad pastes without echoing the key", () => {
+    const aq = "AQ.Ab8RN6Lfake-FAKE_fake.FAKEfakeFAKEfake1234";
+    const out = ps(`
+      $c = { param($n) [string][char]$n }
+      $clean = { param($s) ConvertTo-GeminiKeyInput $s }
+      $diag = { param($s) $p = Get-GeminiKeyInputProblem (ConvertTo-GeminiKeyInput $s); if ($p) { $p } else { 'ok' } }
+      $zw = (& $c 0x200B) + (& $c 0xFEFF) + (& $c 0x00A0)
+      @{ aq = & $diag '${aq}'
+         aiza = & $diag '${FAKE_KEY}'
+         quoted = & $clean ('  "' + '${aq}' + '"' + [char]13 + [char]10)
+         single = & $clean ("'" + '${FAKE_KEY}' + "'")
+         curly = & $clean ((& $c 0x201C) + '${aq}' + (& $c 0x201D))
+         invisible = & $clean ($zw + '${aq}' + (& $c 0x200D) + $zw)
+         ctrlv = & $diag ([string][char]0x16)
+         ctrlvKey = & $diag ('${aq}' + [char]0x16)
+         empty = & $diag '   '
+         nonAscii = & $diag ('${aq}' + (& $c 0x00E9))
+         spaced = & $diag 'AIzaFAKEfake FAKEfakeFAKEfake1234'
+         short = & $diag 'AIzaShort'
+         roundTrip = (Unprotect-GeminiKey (Protect-GeminiKey '${aq}')) -eq '${aq}' } | ConvertTo-Json`) as Record<
+      string,
+      unknown
+    >;
+    expect(out.aq).toBe("ok");
+    expect(out.aiza).toBe("ok");
+    expect(out.quoted).toBe(aq);
+    expect(out.single).toBe(FAKE_KEY);
+    expect(out.curly).toBe(aq);
+    expect(out.invisible).toBe(aq);
+    expect(out.ctrlv).toBe(
+      "The pasted value is 1 characters long; it has control characters: Ctrl+V didn't paste; right-click to paste in this window; it is shorter than 20 characters.",
+    );
+    expect(out.ctrlvKey).toContain("Ctrl+V didn't paste; right-click to paste in this window");
+    expect(out.empty).toBe("Nothing was pasted (the key is empty).");
+    expect(out.nonAscii).toContain("non-ASCII");
+    expect(out.spaced).toContain("it has spaces");
+    expect(out.short).toBe("The pasted value is 9 characters long; it is shorter than 20 characters.");
+    expect(out.roundTrip).toBe(true);
+    for (const v of Object.values(out)) {
+      if (typeof v === "string" && v !== aq && v !== FAKE_KEY) {
+        expect(v).not.toContain("Ab8RN6L");
+        expect(v).not.toContain("AIzaFAKE");
+      }
+    }
+  });
+
   it("never lets a private type reach gemini, even when the policy file lists it", () => {
     const root = tempDir("ai-priv-gem-");
     writePolicy(root, { codex: true, ollama: true, gemini: true });
