@@ -49,7 +49,7 @@ if ($Check) {
         $c.providers.gemini.enabled = $true
         $c.graceSeconds = 0
         [IO.File]::WriteAllText("$root\config.json", (ConvertTo-Json -InputObject $c -Depth 10), (New-Object Text.UTF8Encoding $false))
-        $runId = 'r_gemcheck' + (-join (1..2 | ForEach-Object { 'abcdefghijklmnopqrstuvwxyz0123456789'[(Get-Random -Maximum 36)] }))
+        $runId = 'r_gemcheck' + (-join (1..4 | ForEach-Object { 'abcdefghijklmnopqrstuvwxyz0123456789'[(Get-Random -Maximum 36)] }))
         $job = [ordered]@{ version = 2; runId = $runId; type = 'runner.pinggemini'; idempotencyKey = $runId; input = @{ word = 'ping' } }
         [IO.File]::WriteAllText("$root\queue\selftest\$runId.json", (ConvertTo-Json -InputObject $job -Compress))
         Write-Host "running $runId (runner.pinggemini) through $runJob ..."
