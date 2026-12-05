@@ -133,6 +133,9 @@ describe.skipIf(!available)("runner/lib.ps1 job types", () => {
       "runner.pinggemini",
       "runner.privatecheck",
       "runner.privategemini",
+      "studio.cad",
+      "studio.review",
+      "studio.spec",
     ]);
     expect(out.shippedProblems).toEqual([]);
     expect(out.ok).toEqual(["hub.ok", "hub.web"]);

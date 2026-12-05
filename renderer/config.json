@@ -1,0 +1,12 @@
+{
+  "_readme": "The 3D studio renderer's limits. Installed to D:\\services\\studio-render\\bin\\config.json by install-renderer.ps1 (elevated); commons-api reads openscadVersion from the installed copy. openscad: the pinned OpenSCAD CLI (install-renderer.ps1 downloads and checks it). timeoutSeconds: per render. maxWorkBytes: the work dir while OpenSCAD runs (polled; over it the render is killed). maxStlBytes / max3mfBytes: the outputs (OpenSCAD writes ASCII STL; commons-api turns it into binary). memoryMb: the job object's per-process memory cap.",
+  "openscad": "D:\\services\\openscad\\OpenSCAD-2026.11.20-x86-64\\openscad.exe",
+  "openscadVersion": "2026.11.20",
+  "openscadZip": "https://files.openscad.org/snapshots/OpenSCAD-2026.11.20-x86-64.zip",
+  "openscadSha256": "cc2451c48c59dffac111c3af0e187d7b699469d209d1ac02d5c420d07e934c82",
+  "timeoutSeconds": 120,
+  "maxWorkBytes": 209715200,
+  "maxStlBytes": 157286400,
+  "max3mfBytes": 62914560,
+  "memoryMb": 3072
+}

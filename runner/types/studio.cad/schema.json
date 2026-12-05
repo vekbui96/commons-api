@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["script", "notes"],
+  "properties": {
+    "script": { "type": "string", "maxLength": 100000 },
+    "notes": { "type": "string", "maxLength": 2000 }
+  }
+}

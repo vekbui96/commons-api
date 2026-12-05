@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "fixes", "notes"],
+  "properties": {
+    "verdict": { "type": "string", "enum": ["pass", "fix"] },
+    "fixes": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "fix"],
+        "properties": {
+          "issue": { "type": "string", "maxLength": 300 },
+          "fix": { "type": "string", "maxLength": 500 }
+        }
+      }
+    },
+    "notes": { "type": "string", "maxLength": 2000 }
+  }
+}

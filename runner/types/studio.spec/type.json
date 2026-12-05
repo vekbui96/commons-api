@@ -1,0 +1,27 @@
+{
+  "_readme": "3D studio (Commons app 3d-studio), step 1: reads Ve's description and pictures (a hand sketch with the measurements written on it, a photo or a screenshot) into a JSON spec checklist: parts, features and measurements, each with value, unit and source (from-sketch | estimated | missing). Gemini only (the only provider that takes images): a newer flash model first, the default as the fallback when it is unavailable. Public: printable objects, never people or personal data (the UI says so); Google's free tier may use the pictures. No tools.",
+  "callers": ["commons"],
+  "priority": "normal",
+  "lane": "background",
+  "models": {
+    "normal": ["gemini:gemini-3.8-flash", "gemini:@default"],
+    "no-opus": ["gemini:gemini-3.8-flash", "gemini:@default"],
+    "unknown": ["gemini:gemini-3.8-flash", "gemini:@default"],
+    "hold": ["gemini:gemini-3.8-flash", "gemini:@default"]
+  },
+  "effort": "medium",
+  "maxTurns": 3,
+  "timeoutMinutes": 4,
+  "maxBudgetUsd": 0.1,
+  "dailyCap": 15,
+  "capGroup": "studio.spec",
+  "tools": [],
+  "sensitivity": "public",
+  "images": true,
+  "input": [
+    { "name": "description", "maxChars": 4000 },
+    { "name": "pictures", "maxChars": 400, "required": true }
+  ],
+  "requiredKeys": ["summary", "parts", "features", "measurements", "questions"],
+  "nonEmptyKeys": []
+}
