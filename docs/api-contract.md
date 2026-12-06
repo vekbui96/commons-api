@@ -1484,7 +1484,7 @@ date is used. A bad date: `400 invalid_date`.
 
 Every plan in `vekbui96/plans` and the hand-kept system map, read-only from the plans checkout on server-pc
 (env `COMMONS_PLANS_DIR`, default `D:\projects\plans`). Plan: `D:\projects\plans\2026-12-05-plans-viewer\README.md`.
-**Private build only.** No writes: every route is `GET`.
+**Private build only.** No writes: every route is `GET`; any other method (with a valid CSRF token) answers `405 { "ok": false, "error": "read_only" }`.
 
 Same rules as `consulting`: `Cache-Control: no-store`; a present `Origin` must be the private origin
 (`403 origin_not_allowed` otherwise); success `{ "ok": true, ... }`, errors `{ "ok": false, "error" }`.
