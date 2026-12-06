@@ -120,6 +120,8 @@ Commons fields, which stay:
   "db": "ok",
   "schemaVersion": 1,
   "apps": ["<id>", "..."],
+  "appDbs": [{ "app": "consulting", "file": "consulting.db", "offsite": false }],
+  "warnings": ["consulting.db has no offsite copy (local nightly backups only)"],
   "checks": {
     "db": { "ok": true },
     "identity": { "ok": true }
@@ -137,6 +139,13 @@ Commons fields, which stay:
 - `db` is `"ok"` or `"error"`; `schemaVersion` is a number (or `null` on error);
   `apps` lists the ids of the app routers mounted. Clients read `ok` (and may show
   these); they must not require any other field.
+- `appDbs`: the apps that keep their data in their **own SQLite file** next to commons.db (today
+  `consulting`), `[{ "app": "consulting", "file": "consulting.db", "offsite": false }]`, and a
+  non-critical check `appDbs` (`ok: false` when one does not answer). `offsite` is `true` only for files
+  listed in `COMMONS_OFFSITE_DBS` (comma-separated file names; unset = none).
+- `warnings`: short lines for things Ve should know that are not failures, e.g.
+  `"consulting.db has no offsite copy (local nightly backups only)"`. Always present (`[]` when none);
+  they never change `ok` or the status. The ops hub may show them.
 
 ### Request IDs (every `/api` path)
 
@@ -1277,6 +1286,298 @@ is `queued`/`rendering`, the UI polls `GET /projects/:id` (or `GET /renders/:id`
 metadata (camera, GPS) is removed on upload. They go to **Gemini's free tier**, which may use them to
 improve its models: the UI tells Ve not to photograph people or personal items. Logs and the audit table
 hold ids, actions, counts and sizes only.
+
+### `consulting`: consulting pipeline (owner only, private site only)
+
+Ve's consulting tab, phase 1: clients, a deal pipeline, next steps, a notes timeline, engagements, time
+entries and **tracked** invoices (they are sent from a real invoicing tool; this only records them). No AI.
+Plan: `D:\projects\plans\2026-12-05-consulting\README.md`. **Private build only.**
+
+All under `/api/apps/consulting/`. Same rules as `3d-studio`: every answer has `Cache-Control: no-store`;
+identity, Origin and CSRF errors come first; writes need `X-Commons-Token`; **a present `Origin` must be the
+private origin** (loopback outside production), so the Pages origin gets
+`403 { "ok": false, "error": "origin_not_allowed" }` on every route. Success bodies are `{ "ok": true, ... }`;
+errors `{ "ok": false, "error", "field"? }`.
+
+**Storage.** The app's data is in its **own SQLite file, `consulting.db`**, next to commons.db
+(`D:\services\commons-api\data\consulting.db`), not in commons.db: commons.db is copied nightly, unencrypted,
+into a private GitHub repo, and client data must not go there. consulting.db has local nightly backups only
+(kept 30) until an encrypted offsite copy exists; `GET /summary` and `/api/health` say so (`backup` below,
+health `warnings`).
+
+**Money and dates.** Money is **integer cents, USD** (`currency: "USD"` on engagements; no other currency is
+accepted). Amounts are `0` to `100000000000` (one billion dollars). Dates are `YYYY-MM-DD` (calendar days,
+no time zone); timestamps (`createdAt`, `updatedAt`, `at`) are ISO 8601 UTC. Time is whole **minutes**
+(`1`-`1440` per entry); the UI shows hours.
+
+**Ids.** `cl_`, `dl_`, `nt_`, `en_`, `te_`, `iv_` + 16 hex (clients, deals, notes, engagements, time entries,
+invoices). An unknown or malformed id: `404 not_found`.
+
+**Stages.** Open: `lead` → `talking` → `proposal_sent` → `active`. Closed: `done`, `lost`. Lost reasons:
+`price`, `timing`, `no_reply`, `not_a_fit`, `other` (+ optional `lostNote`). Every stage change is kept in
+the deal's history.
+
+**Endpoints**
+
+| Method + path                       | Body                                                                        | Success                                                                          |
+| ----------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `GET /today?date=YYYY-MM-DD`        |                                                                             | `200 { date, overdue, dueToday, needsNextStep }` (arrays of `deal`)              |
+| `GET /summary?date=YYYY-MM-DD`      |                                                                             | `200 { summary }` (below)                                                        |
+| `GET /clients`                      |                                                                             | `200 { clients: [client] }` (by name)                                            |
+| `POST /clients`                     | `{ name, company?, source?, email?, phone?, contact? }`                     | `201 { client }`                                                                 |
+| `GET /clients/:id`                  |                                                                             | `200 { client, deals: [deal], notes: [note] }`                                   |
+| `PATCH /clients/:id`                | any of the create fields (`null` clears an optional one)                    | `200 { client }`                                                                 |
+| `DELETE /clients/:id`               |                                                                             | `200 {}` (its deals, notes, engagements, time and invoices go too)               |
+| `GET /deals?stage=&clientId=`       | `stage` may also be `open` or `closed`                                      | `200 { deals: [deal] }` (newest `updatedAt` first)                               |
+| `POST /deals`                       | `{ clientId, title, valueCents?, stage?, nextStep?, nextDate? }`            | `201 { deal }` (`stage` default `lead`; an open stage only)                      |
+| `GET /deals/:id`                    |                                                                             | `200 { deal, history: [stageChange], notes: [note], engagements: [engagement] }` |
+| `PATCH /deals/:id`                  | any of `title, valueCents, nextStep, nextDate` (`null` clears)              | `200 { deal }`                                                                   |
+| `POST /deals/:id/stage`             | `{ stage, lostReason?, lostNote? }`                                         | `200 { deal, history }`                                                          |
+| `DELETE /deals/:id`                 |                                                                             | `200 {}` (its notes link, engagements, time and invoices go too)                 |
+| `POST /notes`                       | `{ clientId, dealId?, kind?, body, at? }`                                   | `201 { note }`                                                                   |
+| `PATCH /notes/:id`                  | any of `kind, body, at, dealId` (`dealId: null` unlinks)                    | `200 { note }`                                                                   |
+| `DELETE /notes/:id`                 |                                                                             | `200 {}`                                                                         |
+| `GET /engagements?dealId=`          |                                                                             | `200 { engagements: [engagement] }` (newest `startDate` first)                   |
+| `POST /engagements`                 | `{ dealId, title?, billing, rateCents?, totalCents?, startDate, endDate? }` | `201 { engagement }`                                                             |
+| `GET /engagements/:id`              |                                                                             | `200 { engagement, time: [timeEntry], invoices: [invoice] }`                     |
+| `PATCH /engagements/:id`            | any of the create fields except `dealId`                                    | `200 { engagement }`                                                             |
+| `DELETE /engagements/:id`           |                                                                             | `200 {}` (its time and invoices go too)                                          |
+| `GET /time?engagementId=&from=&to=` | all optional; `from`/`to` inclusive dates                                   | `200 { entries: [timeEntry], totalMinutes }` (newest `date` first)               |
+| `POST /time`                        | `{ engagementId, date, minutes, note? }`                                    | `201 { entry, engagement }`                                                      |
+| `PATCH /time/:id`                   | any of `date, minutes, note`                                                | `200 { entry, engagement }`                                                      |
+| `DELETE /time/:id`                  |                                                                             | `200 { engagement }`                                                             |
+| `POST /invoices`                    | `{ engagementId, number, issuedDate, amountCents, paidDate?, note? }`       | `201 { invoice, engagement }`                                                    |
+| `PATCH /invoices/:id`               | any of `number, issuedDate, amountCents, paidDate, note` (`null` clears)    | `200 { invoice, engagement }`                                                    |
+| `DELETE /invoices/:id`              |                                                                             | `200 { engagement }`                                                             |
+
+`?date=` on `/today` and `/summary` is the browser's local date (send it); without it the server's local
+date is used. A bad date: `400 invalid_date`.
+
+**Shapes**
+
+```jsonc
+// client
+{
+  "id": "cl_0123456789abcdef",
+  "name": "Acme Bakery",            // 1-200 chars
+  "company": "Acme Ltd",            // null or 1-200 chars; same for source, email, phone
+  "source": "referral",             // free text: how they found Ve
+  "email": "owner@example.com",     // free text, not validated beyond length
+  "phone": null,
+  "contact": null,                  // other contact details, null or up to 2000 chars
+  "openDeals": 1,                   // count of deals in an open stage
+  "createdAt": "2026-12-05T18:00:00.000Z",
+  "updatedAt": "2026-12-05T18:00:00.000Z"
+}
+
+// deal
+{
+  "id": "dl_0123456789abcdef",
+  "clientId": "cl_0123456789abcdef",
+  "clientName": "Acme Bakery",
+  "title": "New website",           // 1-200 chars
+  "stage": "talking",               // lead | talking | proposal_sent | active | done | lost
+  "open": true,                     // stage is lead, talking, proposal_sent or active
+  "valueCents": 450000,             // null = not known yet
+  "lostReason": null,               // price | timing | no_reply | not_a_fit | other, only when stage is lost
+  "lostNote": null,                 // null or up to 2000 chars, only when stage is lost
+  "nextStep": "Send the proposal",  // null or 1-300 chars
+  "nextDate": "2026-12-08",         // null or a date
+  "needsNextStep": false,           // open and (nextStep or nextDate is null)
+  "stageChangedAt": "2026-12-05T18:00:00.000Z",
+  "closedAt": null,                 // when it last moved to done or lost; null while open
+  "createdAt": "2026-12-05T18:00:00.000Z",
+  "updatedAt": "2026-12-05T18:00:00.000Z"
+}
+
+// stageChange (history, oldest first; the first one has from: null)
+{ "from": "lead", "to": "talking", "lostReason": null, "at": "2026-12-05T18:00:00.000Z" }
+
+// note (timeline, newest `at` first)
+{
+  "id": "nt_0123456789abcdef",
+  "clientId": "cl_0123456789abcdef",
+  "dealId": null,                   // or the deal it is about (a deal of the same client)
+  "kind": "call",                   // call | email | meeting | decision | note (default note)
+  "body": "…",                      // 1-10000 chars
+  "at": "2026-12-05T18:00:00.000Z", // when it happened; default now
+  "createdAt": "2026-12-05T18:00:00.000Z",
+  "updatedAt": "2026-12-05T18:00:00.000Z"
+}
+
+// engagement
+{
+  "id": "en_0123456789abcdef",
+  "dealId": "dl_0123456789abcdef",
+  "clientId": "cl_0123456789abcdef",
+  "clientName": "Acme Bakery",
+  "dealTitle": "New website",
+  "title": "Website build",         // default: the deal's title
+  "billing": "hourly",              // hourly | fixed
+  "rateCents": 12000,               // hourly: required, per hour; fixed: null
+  "totalCents": null,               // fixed: required; hourly: null
+  "currency": "USD",
+  "startDate": "2026-12-08",
+  "endDate": null,                  // null or a date on/after startDate
+  "totals": {
+    "minutes": 330,                 // all time entries
+    "weekMinutes": 90,              // this ISO week (Mon-Sun) of the server's local date
+    "earnedCents": 66000,           // hourly: round(minutes * rateCents / 60); fixed: totalCents
+    "invoicedCents": 60000,         // sum of its invoices
+    "paidCents": 30000,             // sum of invoices with a paidDate
+    "owedCents": 30000,             // invoiced and not paid yet
+    "uninvoicedCents": 6000         // max(0, earned - invoiced)
+  },
+  "createdAt": "…", "updatedAt": "…"
+}
+
+// timeEntry
+{ "id": "te_…", "engagementId": "en_…", "date": "2026-12-08", "minutes": 90, "note": null, "createdAt": "…" }
+
+// invoice (number unique across all invoices; newest issuedDate first)
+{
+  "id": "iv_…", "engagementId": "en_…", "number": "2026-001", // 1-60 chars
+  "issuedDate": "2026-12-15", "amountCents": 60000, "paidDate": null, "note": null,
+  "createdAt": "…", "updatedAt": "…"
+}
+
+// summary
+{
+  "date": "2026-12-05",
+  "openDeals": 3,
+  "openValueCents": 1250000,        // sum of valueCents over open deals (null values count 0)
+  "byStage": { "lead": { "count": 1, "valueCents": 0 }, "talking": { … }, "proposal_sent": { … },
+               "active": { … }, "done": { … }, "lost": { … } },
+  "minutesThisMonth": 600,          // time entries dated in the month of `date`
+  "minutesThisWeek": 90,            // in the ISO week of `date`
+  "owedCents": 30000,               // all unpaid invoices
+  "paidThisMonthCents": 30000,      // invoices with paidDate in the month of `date`
+  "followUpsDue": 2,                // overdue + dueToday counts, as in /today
+  "needsNextStep": 1,
+  "backup": { "file": "consulting.db", "local": true, "offsite": false }
+}
+```
+
+**Rules.**
+
+- **Today.** Over open deals with a `nextDate`: `overdue` = `nextDate` before `date` (oldest first),
+  `dueToday` = equal to `date`. `needsNextStep` = open deals with `needsNextStep: true` (oldest `updatedAt`
+  first). Closed deals never appear.
+- **Stage moves** (`POST /deals/:id/stage`): any stage to any other stage (Ve can correct a mistake); the same
+  stage `409 same_stage`. `lost` needs `lostReason` (`400 invalid_field`, `field: "lostReason"`); leaving
+  `lost` clears `lostReason` and `lostNote`. Moving to `done` or `lost` sets `closedAt` and keeps
+  `nextStep`/`nextDate` (closed deals are never flagged). A new deal records a first history entry
+  (`from: null`).
+- **Engagements** only on a deal in `active` or `done` (`409 deal_not_active`). `billing: "hourly"` needs
+  `rateCents` and takes no `totalCents`; `fixed` the other way round (`400 invalid_field`). Changing
+  `billing` with a PATCH needs the matching amount in the same PATCH.
+- **Notes** with a `dealId`: the deal must belong to the note's client (`400 invalid_field`, `field: "dealId"`).
+- **Invoices:** duplicate `number` `409 duplicate_number`; `paidDate` before `issuedDate` `400 invalid_field`.
+- **Validation errors:** `400 invalid_field` with `field` naming the first bad field (unknown fields are
+  ignored; a wrong type, an empty required string, a too-long string, a bad date or amount, an unknown enum
+  value). `clientId`/`dealId`/`engagementId` in a body that does not exist: `400 invalid_field` with that
+  field.
+- **Privacy.** Client data is never logged (ids and counts only), never in GitHub, never sent to any AI.
+  Tests and stories use made-up clients only.
+
+### `plans`: plans board and "How it works" (owner only, private site only, read-only)
+
+Every plan in `vekbui96/plans` and the hand-kept system map, read-only from the plans checkout on server-pc
+(env `COMMONS_PLANS_DIR`, default `D:\projects\plans`). Plan: `D:\projects\plans\2026-12-05-plans-viewer\README.md`.
+**Private build only.** No writes: every route is `GET`.
+
+Same rules as `consulting`: `Cache-Control: no-store`; a present `Origin` must be the private origin
+(`403 origin_not_allowed` otherwise); success `{ "ok": true, ... }`, errors `{ "ok": false, "error" }`.
+
+**Only git-tracked files are served.** The API reads the checkout's `.git/index` and serves a file only when
+its path is in it (gitignored personal data is never in the index). Paths are repo-relative with `/`, must
+end in `.md` (the map: `system/map.yaml`), may not contain `..`, a leading `/`, `\` or a drive, and must
+not be a symlink. A path that is not tracked, missing or not allowed answers `404 not_found` (it never says
+which). Files over **512 KB** answer `413 file_too_large`. No checkout or no `.git/index`:
+`503 plans_not_ready`.
+
+| Method + path      | Query                       | Success                                                 |
+| ------------------ | --------------------------- | ------------------------------------------------------- |
+| `GET /plans`       | `status=` (optional filter) | `200 { plans: [planSummary], statuses }` (newest first) |
+| `GET /plans/:slug` |                             | `200 { plan: planSummary, markdown, docs: [docRef] }`   |
+| `GET /doc`         | `path=<repo-relative .md>`  | `200 { path, title, markdown, frontmatter }`            |
+| `GET /map`         |                             | `200 { map }` (below)                                   |
+
+**Which files are plans.** A plan is either a top-level tracked folder with a tracked `README.md`
+(`slug` = the folder name) or a top-level tracked `.md` file other than `README.md`, `CLAUDE.md`
+(`slug` = the file name without `.md`). `:slug` is `[A-Za-z0-9._-]{1,120}`.
+
+```jsonc
+// planSummary
+{
+  "slug": "2026-12-05-consulting",
+  "path": "2026-12-05-consulting/README.md",   // the plan's main file
+  "kind": "folder",                             // folder | file
+  "title": "Consulting tab (private Commons)",  // frontmatter title, else the first "# " heading, else the slug
+  "date": "2026-12-05",                         // from the slug's YYYY-MM-DD prefix, else null
+  "status": "approved",                         // frontmatter: idea | approved | in-progress | done | parked; else null
+  "phase": "1",                                 // frontmatter phase as a string, else null
+  "updated": "2026-12-05",                      // frontmatter updated (YYYY-MM-DD), else null
+  "openQuestions": 5,                           // list items under an "Open questions" heading (below)
+  "docs": 0                                     // other tracked .md files in the folder
+}
+
+// docRef (GET /plans/:slug): the folder's other tracked markdown, by path
+{ "path": "2026-11-27-nfc-controls/backend.md", "title": "…" }
+```
+
+- `statuses`: `{ "idea": n, "approved": n, "in-progress": n, "done": n, "parked": n, "none": n }` over all plans.
+- Order: `date` descending (no date last), then `slug`.
+- `markdown` is the file **without** its frontmatter block. A frontmatter value that is not valid YAML, or a
+  `status` outside the list, makes those fields `null`; it is never an error.
+- **Open questions:** the list items (`-`, `*`, `+` or `1.` at the start of a line, not indented) under the
+  first heading whose text contains "open question" (any level, any case), up to the next heading of the same
+  or a higher level.
+- **Links between plans:** relative links in the markdown (`../2026-12-02-x/README.md`, `backend.md`) resolve
+  against the file's own path; the UI turns them into `GET /plans/:slug` (a plan's main file) or
+  `GET /doc?path=` (any other `.md`). Links to anything else are shown as plain text.
+- `GET /doc` `frontmatter`: the parsed frontmatter object (only string, number and boolean values; `{}` when
+  none).
+
+**The map** (`system/map.yaml`, tracked, same 512 KB cap). Parsed YAML, checked, answered as JSON:
+
+```jsonc
+{
+  "map": {
+    "schema": 1,
+    "updated": "2026-12-05", // string or null
+    "groups": [{ "id": "server-pc", "label": "server-pc (Windows 10)", "summary": "…" }],
+    "nodes": [
+      {
+        "id": "commons-api", // [a-z0-9-]+, unique
+        "label": "Commons API",
+        "kind": "service", // person | site | service | app | ai | loop | hub | vm | task | backup | repo | external
+        "group": "server-pc", // a group id or null
+        "summary": "…", // what it is
+        "code": "D:\\projects\\commons-api (vekbui96/commons-api)", // string or null
+        "deploy": "npm run deploy (elevated) → NSSM commons-api", // string or null
+        "plan": "2026-12-05-consulting", // a plan slug or null
+      },
+    ],
+    "edges": [{ "from": "commons-web", "to": "commons-api", "label": "/api via serve :8445" }],
+    "flows": [
+      {
+        "id": "feedback-to-pr",
+        "label": "Feedback batch → PR",
+        "summary": "…",
+        "steps": [{ "from": "ve", "to": "commons-web", "label": "Give feedback" }],
+      },
+    ],
+  },
+}
+```
+
+- Every `from`/`to`/`group` must name an existing node or group; ids unique; `label` and `kind` required on
+  nodes. A step's `from → to` is highlighted along the edge between them when one exists (either direction);
+  otherwise the UI draws the step on its own.
+- Missing or untracked file: `503 map_not_ready`. Bad YAML or a failed check: `502 map_invalid` with a
+  short `detail` (e.g. `"edge 3: unknown node 'x'"`), never a file system path.
+- Optional fields missing in the YAML come back as `null` (`groups`, `edges`, `flows` as `[]`).
 
 ## Key-value storage
 
