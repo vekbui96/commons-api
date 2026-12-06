@@ -29,7 +29,7 @@ commons-api/
 │  │  ├─ log.ts         the JSON logger and the build version
 │  │  └─ index.ts       the public interface apps import
 │  │  ├─ github.ts      shared: write one file to a GitHub repo (profiles, nfc-controls)
-│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, loops, profiles, nfc-controls, resume-tailor, feedback, 3d-studio)
+│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, loops, profiles, nfc-controls, resume-tailor, feedback, 3d-studio, consulting, plans)
 ├─ eslint/              local lint rule: the wall between apps
 ├─ runner/              generic AI runner, resume-tailor + 3d-studio + hub job types (PowerShell, tasks as Ve; runner/README.md)
 ├─ renderer/            the 3d-studio's sandboxed OpenSCAD renderer (PowerShell task as Ve; renderer/README.md)
@@ -39,13 +39,16 @@ commons-api/
 └─ docs/                api-contract.md, nfc-controls-contract.md, templates/app-CLAUDE.md
 ```
 
-- Apps never open their own port, database or process.
+- Apps never open their own port, database or process. An app whose data must stay out of
+  commons.db (`consulting`) gets its own file through core: `ctx.ownDb()`.
 - `src/apps/<id>/routes.ts` default-exports `defineAppRouter((ctx) => router)`.
   The entry point finds it on start and mounts it under `/api/apps/<id>/`.
 - `ctx.env(name)` reads a `COMMONS_*` environment variable (trimmed, empty is
   `undefined`; any other name throws), so apps never import `src/config.ts`.
 - `ctx` has `id`, `kv` (key-value store scoped to the app), `db` (the shared
-  database; prefix any tables an app adds with its id) and `log(msg)` (one JSON
+  database; prefix any tables an app adds with its id), `ownDb()` (the app's own SQLite file
+  `<id>.db` next to commons.db, opened by core; listed in `/api/health` `appDbs`, with a
+  `warnings` line while it has no offsite copy) and `log(msg)` (one JSON
   log line tagged with the app id; never request text or personal data).
 - Core routes: `GET /api/health` (open; the homelab standard shape plus the older
   fields) and `GET /api/session` (owner only: login + CSRF token).
@@ -103,39 +106,43 @@ PowerShell script (`scripts/check-app.ps1`), for this Windows box.
 
 ## Config (environment variables)
 
-| Variable                          | Default                                   | Notes                                                                                                                                                                                               |
-| --------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `COMMONS_PORT`                    | `8790`                                    | 8787/8788/8080/8200 are taken on server-pc                                                                                                                                                          |
-| `COMMONS_HOST`                    | `127.0.0.1`                               | loopback only; the identity headers are trusted only because of this                                                                                                                                |
-| `COMMONS_DB_PATH`                 | `data/commons.db`                         | `data/` is gitignored; `identity.json` is cached next to it                                                                                                                                         |
-| `NODE_ENV`                        | unset                                     | `production`: no localhost origins, Host must be the 8445 name, owner read from tailscale, TCP peer must be tailscaled                                                                              |
-| `COMMONS_OWNER_LOGIN`             | from `tailscale status`                   | override the owner's tailnet login (never commit it)                                                                                                                                                |
-| `COMMONS_PUBLIC_HOST`             | the 8445 host in production               | the `Host` that identity routes require                                                                                                                                                             |
-| `COMMONS_ARCH_PATH`               | `D:\hub\state\architecture.json`          | `server-map`: the hub's architecture map, read-only                                                                                                                                                 |
-| `COMMONS_WORK_VIEW_PATH`          | `D:\hub\state\work-view.json`             | `loops`: the hub's work view (loops + queue), read-only                                                                                                                                             |
-| `COMMONS_INBOX_REQUESTS_DIR`      | `D:\hub\state\inbox-requests`             | `loops`: drop folder for inbox action requests (the API only creates new files there)                                                                                                               |
-| `COMMONS_INBOX_RESULTS_DIR`       | `D:\hub\state\inbox-results`              | `loops`: the hub's results for those requests, read-only                                                                                                                                            |
-| `COMMONS_PROFILES_REPO`           | `vekbui96/commons-profiles`               | `profiles`: the repo `POST /publish` writes `profiles.json` to (branch `main`)                                                                                                                      |
-| `COMMONS_PROFILES_TOKEN`          | unset                                     | `profiles`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: publish answers `503`. Set with `npm run deploy -- -SetProfilesToken` (elevated); deploys keep it |
-| `COMMONS_NFC_SNAPSHOT_PATH`       | unset (no snapshot)                       | `nfc-controls`: where it writes the public-tag snapshot for the gateway. Deploy sets `D:\services\commons-public\snapshot\public-tags.json`                                                         |
-| `COMMONS_NFC_PUBLIC_DB`           | unset (no import)                         | `nfc-controls`: the gateway's `public.db`, opened read-only, rows treated as untrusted. Deploy sets `D:\services\commons-public\data\public.db`                                                     |
-| `COMMONS_NFC_PUBLIC_LINK_BASE`    | `https://vekbui96.github.io/commons/#/t/` | `nfc-controls`: the start of every tag link                                                                                                                                                         |
-| `COMMONS_NFC_BACKUP_REPO`         | `vekbui96/commons-nfc-tags`               | `nfc-controls`: the public repo the encrypted backup `tags.json` goes to (branch `main`, served by Pages)                                                                                           |
-| `COMMONS_NFC_BACKUP_TOKEN`        | unset                                     | `nfc-controls`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: no backup copy. Set with `npm run deploy -- -SetSecret COMMONS_NFC_BACKUP_TOKEN` (elevated)   |
-| `COMMONS_RESUME_AI_DIR`           | `D:\services\resume-ai`                   | `resume-tailor`: the runner folder (queue, out, bin\config.json)                                                                                                                                    |
-| `COMMONS_RESUME_AI_TASK`          | `\Commons\resume-ai-runner`               | `resume-tailor`: the task commons-api starts with `schtasks /run`                                                                                                                                   |
-| `COMMONS_PLAN_BUDGET_PATH`        | `D:\hub\state\plan-budget.json`           | `resume-tailor`: the hub's plan-budget verdict (`hold` stops runs; missing, invalid or stale = Sonnet)                                                                                              |
-| `COMMONS_RESUME_ARCHIVE_DAYS`     | `90`                                      | `resume-tailor`: archived jobs are deleted after this many days                                                                                                                                     |
-| `COMMONS_RESUME_PRIVATE_ORIGIN`   | the 8445 origin                           | `resume-tailor`: the only browser origin its routes accept (plus loopback outside production)                                                                                                       |
-| `COMMONS_FEEDBACK_SPOOL_DIR`      | `D:\services\commons-feedback`            | `feedback`: the spool the Commons loop reads (`outbox\`, `processed\`, `status\`); created with its ACL by `scripts/feedback-spool.ps1` (deploy), never by the API                                  |
-| `COMMONS_FEEDBACK_DATA_DIR`       | `feedback\` next to the database          | `feedback`: screenshots of every batch (`<batchId>\<itemId>.png`)                                                                                                                                   |
-| `COMMONS_FEEDBACK_PRIVATE_ORIGIN` | the 8445 origin                           | `feedback`: the only browser origin its routes accept (plus loopback outside production)                                                                                                            |
-| `COMMONS_STUDIO_DATA_DIR`         | `3d-studio\` next to the database         | `3d-studio`: uploads and renders (`uploads\<projectId>\`, `renders\<projectId>\<renderId>\`)                                                                                                        |
-| `COMMONS_STUDIO_AI_DIR`           | `D:\services\resume-ai`                   | `3d-studio`: the AI runner folder (the `studio.*` types)                                                                                                                                            |
-| `COMMONS_STUDIO_AI_TASK`          | `\AI\runner-background`                   | `3d-studio`: the runner's background lane task                                                                                                                                                      |
-| `COMMONS_STUDIO_RENDER_DIR`       | `D:\services\studio-render`               | `3d-studio`: the renderer folder (`queue\`, `out\`, `bin\config.json`)                                                                                                                              |
-| `COMMONS_STUDIO_RENDER_TASK`      | `\Commons\studio-render`                  | `3d-studio`: the renderer task commons-api starts with `schtasks /run`                                                                                                                              |
-| `COMMONS_STUDIO_PRIVATE_ORIGIN`   | the 8445 origin                           | `3d-studio`: the only browser origin its routes accept (plus loopback)                                                                                                                              |
+| Variable                            | Default                                   | Notes                                                                                                                                                                                               |
+| ----------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `COMMONS_PORT`                      | `8790`                                    | 8787/8788/8080/8200 are taken on server-pc                                                                                                                                                          |
+| `COMMONS_HOST`                      | `127.0.0.1`                               | loopback only; the identity headers are trusted only because of this                                                                                                                                |
+| `COMMONS_DB_PATH`                   | `data/commons.db`                         | `data/` is gitignored; `identity.json` is cached next to it                                                                                                                                         |
+| `NODE_ENV`                          | unset                                     | `production`: no localhost origins, Host must be the 8445 name, owner read from tailscale, TCP peer must be tailscaled                                                                              |
+| `COMMONS_OWNER_LOGIN`               | from `tailscale status`                   | override the owner's tailnet login (never commit it)                                                                                                                                                |
+| `COMMONS_PUBLIC_HOST`               | the 8445 host in production               | the `Host` that identity routes require                                                                                                                                                             |
+| `COMMONS_ARCH_PATH`                 | `D:\hub\state\architecture.json`          | `server-map`: the hub's architecture map, read-only                                                                                                                                                 |
+| `COMMONS_WORK_VIEW_PATH`            | `D:\hub\state\work-view.json`             | `loops`: the hub's work view (loops + queue), read-only                                                                                                                                             |
+| `COMMONS_INBOX_REQUESTS_DIR`        | `D:\hub\state\inbox-requests`             | `loops`: drop folder for inbox action requests (the API only creates new files there)                                                                                                               |
+| `COMMONS_INBOX_RESULTS_DIR`         | `D:\hub\state\inbox-results`              | `loops`: the hub's results for those requests, read-only                                                                                                                                            |
+| `COMMONS_PROFILES_REPO`             | `vekbui96/commons-profiles`               | `profiles`: the repo `POST /publish` writes `profiles.json` to (branch `main`)                                                                                                                      |
+| `COMMONS_PROFILES_TOKEN`            | unset                                     | `profiles`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: publish answers `503`. Set with `npm run deploy -- -SetProfilesToken` (elevated); deploys keep it |
+| `COMMONS_NFC_SNAPSHOT_PATH`         | unset (no snapshot)                       | `nfc-controls`: where it writes the public-tag snapshot for the gateway. Deploy sets `D:\services\commons-public\snapshot\public-tags.json`                                                         |
+| `COMMONS_NFC_PUBLIC_DB`             | unset (no import)                         | `nfc-controls`: the gateway's `public.db`, opened read-only, rows treated as untrusted. Deploy sets `D:\services\commons-public\data\public.db`                                                     |
+| `COMMONS_NFC_PUBLIC_LINK_BASE`      | `https://vekbui96.github.io/commons/#/t/` | `nfc-controls`: the start of every tag link                                                                                                                                                         |
+| `COMMONS_NFC_BACKUP_REPO`           | `vekbui96/commons-nfc-tags`               | `nfc-controls`: the public repo the encrypted backup `tags.json` goes to (branch `main`, served by Pages)                                                                                           |
+| `COMMONS_NFC_BACKUP_TOKEN`          | unset                                     | `nfc-controls`: **secret**, fine-grained GitHub token (Contents read/write on that repo only). Unset: no backup copy. Set with `npm run deploy -- -SetSecret COMMONS_NFC_BACKUP_TOKEN` (elevated)   |
+| `COMMONS_RESUME_AI_DIR`             | `D:\services\resume-ai`                   | `resume-tailor`: the runner folder (queue, out, bin\config.json)                                                                                                                                    |
+| `COMMONS_RESUME_AI_TASK`            | `\Commons\resume-ai-runner`               | `resume-tailor`: the task commons-api starts with `schtasks /run`                                                                                                                                   |
+| `COMMONS_PLAN_BUDGET_PATH`          | `D:\hub\state\plan-budget.json`           | `resume-tailor`: the hub's plan-budget verdict (`hold` stops runs; missing, invalid or stale = Sonnet)                                                                                              |
+| `COMMONS_RESUME_ARCHIVE_DAYS`       | `90`                                      | `resume-tailor`: archived jobs are deleted after this many days                                                                                                                                     |
+| `COMMONS_RESUME_PRIVATE_ORIGIN`     | the 8445 origin                           | `resume-tailor`: the only browser origin its routes accept (plus loopback outside production)                                                                                                       |
+| `COMMONS_FEEDBACK_SPOOL_DIR`        | `D:\services\commons-feedback`            | `feedback`: the spool the Commons loop reads (`outbox\`, `processed\`, `status\`); created with its ACL by `scripts/feedback-spool.ps1` (deploy), never by the API                                  |
+| `COMMONS_FEEDBACK_DATA_DIR`         | `feedback\` next to the database          | `feedback`: screenshots of every batch (`<batchId>\<itemId>.png`)                                                                                                                                   |
+| `COMMONS_FEEDBACK_PRIVATE_ORIGIN`   | the 8445 origin                           | `feedback`: the only browser origin its routes accept (plus loopback outside production)                                                                                                            |
+| `COMMONS_STUDIO_DATA_DIR`           | `3d-studio\` next to the database         | `3d-studio`: uploads and renders (`uploads\<projectId>\`, `renders\<projectId>\<renderId>\`)                                                                                                        |
+| `COMMONS_STUDIO_AI_DIR`             | `D:\services\resume-ai`                   | `3d-studio`: the AI runner folder (the `studio.*` types)                                                                                                                                            |
+| `COMMONS_STUDIO_AI_TASK`            | `\AI\runner-background`                   | `3d-studio`: the runner's background lane task                                                                                                                                                      |
+| `COMMONS_STUDIO_RENDER_DIR`         | `D:\services\studio-render`               | `3d-studio`: the renderer folder (`queue\`, `out\`, `bin\config.json`)                                                                                                                              |
+| `COMMONS_STUDIO_RENDER_TASK`        | `\Commons\studio-render`                  | `3d-studio`: the renderer task commons-api starts with `schtasks /run`                                                                                                                              |
+| `COMMONS_STUDIO_PRIVATE_ORIGIN`     | the 8445 origin                           | `3d-studio`: the only browser origin its routes accept (plus loopback)                                                                                                                              |
+| `COMMONS_CONSULTING_PRIVATE_ORIGIN` | the 8445 origin                           | `consulting`: the only browser origin its routes accept (plus loopback)                                                                                                                             |
+| `COMMONS_OFFSITE_DBS`               | unset (none)                              | comma-separated app database file names that have an offsite copy; any other (today `consulting.db`) shows a `warnings` line in `/api/health`                                                       |
+| `COMMONS_PLANS_DIR`                 | `D:\projects\plans`                       | `plans`: the plans checkout, read-only; only files in its `.git/index` are served                                                                                                                   |
+| `COMMONS_PLANS_PRIVATE_ORIGIN`      | the 8445 origin                           | `plans`: the only browser origin its routes accept (plus loopback)                                                                                                                                  |
 
 ## Shared kit, logs and request IDs
 
@@ -288,10 +295,16 @@ stays tailnet only. An encrypted static backup of link and note tags goes to
 
 ## Backups of commons.db
 
+**consulting.db** (the `consulting` app's own file, `data\consulting.db`) holds client data and is
+deliberately **not** in the hub's offsite job (its allowlist is `commons.db` only, and that repo is
+unencrypted). Its only copies are the local nightly ones below (`consulting-<stamp>.db`, kept 30)
+until an encrypted offsite copy exists; `/api/health` carries a `warnings` line saying so, and
+`GET /api/apps/consulting/summary` has `backup.offsite: false`.
+
 commons.db now holds resume text, postings and saved facts (`resume-tailor`), so it is private
 and backed up twice:
 
-- **Local, nightly:** task `commons-api-backup` (SYSTEM, 02:20) runs `scripts/backup-db.mjs`
+- **Local, nightly:** task `commons-api-backup` (SYSTEM, 02:20) runs `scripts/backup-db.mjs --db commons.db --db consulting.db`
   (copied to `D:\services\commons-api-backup\`, SYSTEM and Administrators only): opens commons.db
   read-only, `VACUUM INTO` a copy, `PRAGMA integrity_check`, skips it when unchanged, keeps 30 in
   `D:\services\backups\commons-api\` (SYSTEM and Administrators only). Install (elevated):

@@ -1,6 +1,7 @@
 import express, { type ErrorRequestHandler, type Express, type RequestHandler } from "express";
 import type { DatabaseSync } from "node:sqlite";
 import { schemaVersion } from "./core/db";
+import { appDbWarnings, createAppDbs, type AppDbs } from "./core/appDb";
 import { createKv } from "./core/kv";
 import { appPrefix, createEnvReader, type DiscoveredApp } from "./core/apps";
 import { originGuard, requireCsrf, requireOwner, type SecurityConfig } from "./core/security";
@@ -15,6 +16,8 @@ export interface ServerDeps {
   env?: NodeJS.ProcessEnv;
   /** JSON logger (access log, app logs). Default: writes nothing (tests). */
   log?: Logger;
+  /** Apps' own database files (ctx.ownDb). Default: in-memory (tests). */
+  appDbs?: AppDbs;
 }
 
 function safeSchemaVersion(db: DatabaseSync): number | null {
@@ -35,6 +38,7 @@ export function createServer({
   apps,
   env = process.env,
   log = silentLogger,
+  appDbs = createAppDbs(":memory:", env),
 }: ServerDeps): Express {
   const server = express();
   server.disable("x-powered-by");
@@ -59,6 +63,22 @@ export function createServer({
             critical: false,
             run: () => (security.ownerLogin ? true : { ok: false, detail: "owner login not loaded yet" }),
           },
+          "app-dbs": {
+            critical: false,
+            run: () => {
+              const bad = appDbs.list().filter(({ db: own }) => {
+                try {
+                  own.prepare("SELECT 1").get();
+                  return false;
+                } catch {
+                  return true;
+                }
+              });
+              return bad.length
+                ? { ok: false, detail: `not answering: ${bad.map((d) => d.file).join(", ")}` }
+                : true;
+            },
+          },
         },
       }),
       (body) => ({
@@ -66,6 +86,8 @@ export function createServer({
         db: body.checks.db?.ok ? "ok" : "error",
         schemaVersion: body.checks.db?.ok ? safeSchemaVersion(db) : null,
         apps: apps.map((app) => app.id),
+        appDbs: appDbs.list().map(({ app, file, offsite }) => ({ app, file, offsite })),
+        warnings: appDbWarnings(appDbs.list()),
       }),
     ),
   );
@@ -88,6 +110,7 @@ export function createServer({
       id: app.id,
       kv: createKv(db, app.id),
       db,
+      ownDb: () => appDbs.open(app.id),
       env: readEnv,
       log: (msg) => appLog.info(msg),
     });

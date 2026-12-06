@@ -59,4 +59,48 @@ describe("scripts/backup-db.mjs", () => {
 
     expect(run(path.join(dir, "missing.db"), dest)).toMatchObject({ code: 1, out: { ok: false } });
   });
+
+  it("backs up several databases (commons.db + consulting.db), each rotated on its own, and fails on a missing one", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "commons-backup-"));
+    dirs.push(dir);
+    const dest = path.join(dir, "backups");
+    for (const name of ["commons", "consulting"]) {
+      const db = new DatabaseSync(path.join(dir, `${name}.db`));
+      db.exec(`CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('${name}');`);
+      db.close();
+    }
+    const args = (...dbs: string[]) => [
+      "--no-warnings",
+      SCRIPT,
+      ...dbs.flatMap((d) => ["--db", path.join(dir, d)]),
+      "--dest",
+      dest,
+      "--keep",
+      "2",
+    ];
+    const r = spawnSync(process.execPath, args("commons.db", "consulting.db"), { encoding: "utf8" });
+    expect(r.status).toBe(0);
+    const lines = r.stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines.map((l) => [l.db, l.action])).toEqual([
+      ["commons", "saved"],
+      ["consulting", "saved"],
+    ]);
+    const files = readdirSync(dest).sort();
+    expect(files.filter((f) => f.startsWith("commons-"))).toHaveLength(1);
+    expect(files.filter((f) => f.startsWith("consulting-"))).toHaveLength(1);
+
+    const bad = spawnSync(process.execPath, args("commons.db", "missing.db"), { encoding: "utf8" });
+    expect(bad.status).toBe(1);
+    const out = bad.stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(out).toMatchObject([
+      { ok: true, db: "commons", action: "unchanged" },
+      { ok: false, db: "missing" },
+    ]);
+  });
 });

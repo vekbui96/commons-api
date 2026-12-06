@@ -141,7 +141,7 @@ Commons fields, which stay:
   these); they must not require any other field.
 - `appDbs`: the apps that keep their data in their **own SQLite file** next to commons.db (today
   `consulting`), `[{ "app": "consulting", "file": "consulting.db", "offsite": false }]`, and a
-  non-critical check `appDbs` (`ok: false` when one does not answer). `offsite` is `true` only for files
+  non-critical check `checks.app-dbs` (`ok: false` when one does not answer). `offsite` is `true` only for files
   listed in `COMMONS_OFFSITE_DBS` (comma-separated file names; unset = none).
 - `warnings`: short lines for things Ve should know that are not failures, e.g.
   `"consulting.db has no offsite copy (local nightly backups only)"`. Always present (`[]` when none);

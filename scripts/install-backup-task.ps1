@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Installs (or removes) the nightly local backup of commons.db: task \commons-api-backup,
+  Installs (or removes) the nightly local backup of commons.db and consulting.db (the consulting
+  app's own database, which is NOT in the hub's unencrypted offsite job): task \commons-api-backup,
   SYSTEM, daily 02:20 (after cardlens-backup at 02:00, before the hub's off-site job at 02:47).
   Run from an ELEVATED Windows PowerShell. Never run by an agent.
 
@@ -14,7 +15,9 @@
   - Creates <Dest> (default D:\services\backups\commons-api) with the same protected ACL: the
     copies hold resume text, postings and saved facts, and D:\services\backups is readable by
     Authenticated Users.
-  - Registers the task: node.exe --no-warnings backup-db.mjs --db <Db> --dest <Dest> --keep <Keep>.
+  - Registers the task: node.exe --no-warnings backup-db.mjs --db <Db> [--db <ExtraDb>]... --dest <Dest> --keep <Keep>.
+    Each database rotates on its own (commons-<stamp>.db, consulting-<stamp>.db). A listed database
+    that is missing fails the run (task result 1), never a silent skip.
     The script opens commons.db read-only, takes VACUUM INTO, integrity-checks the copy, skips
     it when unchanged and keeps the newest <Keep>.
   - -RunNow: also start the task once and print its result.
@@ -22,6 +25,7 @@
 #>
 param(
     [string]$Db = 'D:\services\commons-api\data\commons.db',
+    [string[]]$ExtraDb = @('D:\services\commons-api\data\consulting.db'),
     [string]$Dest = 'D:\services\backups\commons-api',
     [string]$BinDir = 'D:\services\commons-api-backup',
     [int]$Keep = 30,
@@ -63,14 +67,15 @@ Write-Host "ACL on ${BinDir}:"; & icacls.exe $BinDir
 Write-Host "ACL on ${Dest}:"; & icacls.exe $Dest
 
 $script = Join-Path $BinDir 'backup-db.mjs'
-$argument = "--no-warnings `"$script`" --db `"$Db`" --dest `"$Dest`" --keep $Keep"
+$dbArgs = (@($Db) + @($ExtraDb | Where-Object { $_ }) | ForEach-Object { "--db `"$_`"" }) -join ' '
+$argument = "--no-warnings `"$script`" $dbArgs --dest `"$Dest`" --keep $Keep"
 $action = New-ScheduledTaskAction -Execute $node -Argument $argument -WorkingDirectory $BinDir
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15) `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $task = New-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
-    -Description "Nightly local backup of commons.db (VACUUM INTO, integrity check, keep $Keep) into $Dest. Source: D:\projects\commons-api\scripts\backup-db.mjs"
+    -Description "Nightly local backup of commons.db + app databases (VACUUM INTO, integrity check, keep $Keep) into $Dest. Source: D:\projects\commons-api\scripts\backup-db.mjs"
 Register-ScheduledTask -TaskName $TaskName -InputObject $task -Force | Out-Null
 Write-Host "registered \$TaskName (SYSTEM, daily $At): $node $argument"
 
@@ -80,6 +85,6 @@ if ($RunNow) {
     do { Start-Sleep -Seconds 2; $info = Get-ScheduledTask -TaskName $TaskName } while ($info.State -eq 'Running' -and (Get-Date) -lt $until)
     $res = (Get-ScheduledTaskInfo -TaskName $TaskName).LastTaskResult
     Write-Host "last result: $res (0 = ok)"
-    Get-ChildItem -LiteralPath $Dest -Filter 'commons-*.db' | Sort-Object Name -Descending | Select-Object -First 3 Name, Length, LastWriteTime | Format-Table -AutoSize
+    Get-ChildItem -LiteralPath $Dest -Filter '*-*.db' | Sort-Object LastWriteTime -Descending | Select-Object -First 4 Name, Length, LastWriteTime | Format-Table -AutoSize
     if ($res -ne 0) { throw "backup task failed (last result $res)" }
 }

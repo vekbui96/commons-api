@@ -18,6 +18,12 @@ export interface AppContext {
   /** The shared database, for apps that outgrow the KV store. Prefix any tables with the app id. */
   db: DatabaseSync;
   /**
+   * Opens (once) this app's OWN SQLite file, `<id>.db` next to commons.db, for data that must not
+   * be in commons.db (commons.db is copied offsite unencrypted). The app migrates it itself (its
+   * `PRAGMA user_version`). Health lists it (`appDbs`) and warns while it has no offsite copy.
+   */
+  ownDb(): DatabaseSync;
+  /**
    * Reads a `COMMONS_*` environment variable (trimmed; empty or unset is
    * undefined), so apps get their config without importing src/config.ts.
    * Read at call time. Any other name throws: apps never read arbitrary env.

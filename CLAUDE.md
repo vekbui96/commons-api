@@ -53,6 +53,9 @@ working on that app.
   tested in `test/app-boundaries.test.ts`). Don't disable it; fix the import.
 - **Data:** each app owns its own tables, prefixed with its id (`<id>_...`), and
   its own migrations. Apps never read or write another app's tables or KV.
+  Data that must stay out of commons.db (it goes offsite unencrypted) uses
+  `ctx.ownDb()` (`<id>.db`, opened by core, listed in health); never open a
+  database file yourself. Today only `consulting`.
 - **Reuse:** no source imports between apps. A finished app is reused only
   through its published API or embed, never by copying or importing its code.
   Code two apps need goes into `src/core` as a deliberate shared feature.

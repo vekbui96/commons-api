@@ -50,6 +50,8 @@ describe("standard health", () => {
       "db",
       "schemaVersion",
       "apps",
+      "appDbs",
+      "warnings",
       "checks",
     ]);
     expect(body).toMatchObject({

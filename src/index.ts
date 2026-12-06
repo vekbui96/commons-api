@@ -5,6 +5,7 @@
  */
 import { loadConfig, PAGES_ORIGIN } from "./config";
 import { openDatabase } from "./core/db";
+import { appDbWarnings, createAppDbs } from "./core/appDb";
 import { discoverApps } from "./core/apps";
 import { newCsrfToken, type SecurityConfig } from "./core/security";
 import {
@@ -56,7 +57,10 @@ if (config.production) {
   void loadIdentity();
 }
 
-const server = createServer({ db, security, apps, log: logger });
+const appDbs = createAppDbs(config.dbPath);
+const server = createServer({ db, security, apps, log: logger, appDbs });
+// Nothing fails silently: an app database without an offsite copy is a standing warning (also in /api/health).
+for (const warning of appDbWarnings(appDbs.list())) logger.warn(warning);
 const listener = server.listen(config.port, config.host, () => {
   const mounted = apps.length ? apps.map((a) => a.id).join(", ") : "none";
   logger.info(`commons server on http://${config.host}:${config.port}`, {
@@ -69,6 +73,7 @@ const listener = server.listen(config.port, config.host, () => {
 
 function shutdown() {
   listener.close(() => {
+    appDbs.closeAll();
     db.close();
     process.exit(0);
   });
