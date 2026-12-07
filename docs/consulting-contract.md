@@ -8,7 +8,8 @@ contract, not this file. Plan and Ve's decisions: `D:\projects\plans\2026-12-05-
 
 Status: **phase 1, 2026-12-06** (replaces the 2026-12-05 draft in `docs/api-contract.md`). Phase 1 is the
 tab only: clients, pipeline, next steps, notes, engagements, time, tracked invoices. No workflow runs, no
-client planes, no AI.
+client planes, no AI. **Client metadata** (free-form `metadata` object on every client) was added on
+2026-12-06; the change is additive.
 
 ## Where it runs and who may call it
 
@@ -85,37 +86,38 @@ client planes, no AI.
 
 All paths are relative to `/api/apps/consulting`.
 
-| Method + path                       | Body / query                                                                                            | Success                                                                                |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `GET /today?date=`                  |                                                                                                         | `200 { date, overdue, dueToday, needsNextStep }` (arrays of `deal`)                    |
-| `GET /summary?date=`                |                                                                                                         | `200 { summary }`                                                                      |
-| `GET /badge?date=`                  |                                                                                                         | `200 { date, count, overdue, gates }`                                                  |
-| `GET /clients`                      |                                                                                                         | `200 { clients: [client] }` (by name)                                                  |
-| `POST /clients`                     | `{ name, company?, source?, email?, phone?, contact?, slug?, workspaceRepo?, siteRepo?, environment? }` | `201 { client }`                                                                       |
-| `GET /clients/:id`                  |                                                                                                         | `200 { client, deals: [deal], notes: [note] }`                                         |
-| `PATCH /clients/:id`                | any create field except `slug`                                                                          | `200 { client }`                                                                       |
-| `DELETE /clients/:id`               |                                                                                                         | `200 {}` (its deals, notes, engagements, time and invoices go too)                     |
-| `GET /deals?stage=&clientId=`       | `stage`: a stage, `open` or `closed`                                                                    | `200 { deals: [deal] }` (newest `updatedAt` first)                                     |
-| `POST /deals`                       | `{ clientId, title, valueCents?, stage?, nextStep?, nextDate? }`                                        | `201 { deal }`                                                                         |
-| `GET /deals/:id?date=`              |                                                                                                         | `200 { deal, history: [stageChange], notes: [note], engagements: [engagement] }`       |
-| `PATCH /deals/:id`                  | any of `title, valueCents, nextStep, nextDate`                                                          | `200 { deal }`                                                                         |
-| `POST /deals/:id/stage`             | `{ stage, lostReason?, lostNote? }`                                                                     | `200 { deal, history }`                                                                |
-| `DELETE /deals/:id`                 |                                                                                                         | `200 {}` (its engagements, time and invoices go too; its notes stay, unlinked)         |
-| `POST /notes`                       | `{ clientId, dealId?, kind?, body, at? }`                                                               | `201 { note }`                                                                         |
-| `PATCH /notes/:id`                  | any of `kind, body, at, dealId` (`dealId: null` unlinks)                                                | `200 { note }`                                                                         |
-| `DELETE /notes/:id`                 |                                                                                                         | `200 {}`                                                                               |
-| `GET /engagements?dealId=&date=`    |                                                                                                         | `200 { week, engagements: [engagement] }` (newest `startDate` first)                   |
-| `POST /engagements?date=`           | `{ dealId, title?, billing, rateCents?, totalCents?, startDate, endDate? }`                             | `201 { engagement }`                                                                   |
-| `GET /engagements/:id?date=`        |                                                                                                         | `200 { week, engagement, weeks: [weekTotal], time: [timeEntry], invoices: [invoice] }` |
-| `PATCH /engagements/:id?date=`      | any create field except `dealId`                                                                        | `200 { engagement }`                                                                   |
-| `DELETE /engagements/:id`           |                                                                                                         | `200 {}` (its time and invoices go too)                                                |
-| `GET /time?engagementId=&from=&to=` | all optional; `from`/`to` inclusive dates                                                               | `200 { entries: [timeEntry], totalMinutes }` (newest `date` first)                     |
-| `POST /time?date=`                  | `{ engagementId, date, minutes, note? }`                                                                | `201 { entry, engagement }`                                                            |
-| `PATCH /time/:id?date=`             | any of `date, minutes, note`                                                                            | `200 { entry, engagement }`                                                            |
-| `DELETE /time/:id?date=`            |                                                                                                         | `200 { engagement }`                                                                   |
-| `POST /invoices?date=`              | `{ engagementId, number, issuedDate, amountCents, paidDate?, note? }`                                   | `201 { invoice, engagement }`                                                          |
-| `PATCH /invoices/:id?date=`         | any of `number, issuedDate, amountCents, paidDate, note`                                                | `200 { invoice, engagement }`                                                          |
-| `DELETE /invoices/:id?date=`        |                                                                                                         | `200 { engagement }`                                                                   |
+| Method + path                       | Body / query                                                                                                       | Success                                                                                |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| `GET /today?date=`                  |                                                                                                                    | `200 { date, overdue, dueToday, needsNextStep }` (arrays of `deal`)                    |
+| `GET /summary?date=`                |                                                                                                                    | `200 { summary }`                                                                      |
+| `GET /badge?date=`                  |                                                                                                                    | `200 { date, count, overdue, gates }`                                                  |
+| `GET /clients`                      |                                                                                                                    | `200 { clients: [client] }` (by name)                                                  |
+| `POST /clients`                     | `{ name, company?, source?, email?, phone?, contact?, slug?, workspaceRepo?, siteRepo?, environment?, metadata? }` | `201 { client }`                                                                       |
+| `GET /clients/:id`                  |                                                                                                                    | `200 { client, deals: [deal], notes: [note] }`                                         |
+| `PATCH /clients/:id`                | any create field except `slug`; `metadata` **replaces** the whole object                                           | `200 { client }`                                                                       |
+| `PATCH /clients/:id/metadata`       | `{ metadata: { key: value \| null } }`: **merges** top-level keys, `null` deletes a key                            | `200 { client }`                                                                       |
+| `DELETE /clients/:id`               |                                                                                                                    | `200 {}` (its deals, notes, engagements, time and invoices go too)                     |
+| `GET /deals?stage=&clientId=`       | `stage`: a stage, `open` or `closed`                                                                               | `200 { deals: [deal] }` (newest `updatedAt` first)                                     |
+| `POST /deals`                       | `{ clientId, title, valueCents?, stage?, nextStep?, nextDate? }`                                                   | `201 { deal }`                                                                         |
+| `GET /deals/:id?date=`              |                                                                                                                    | `200 { deal, history: [stageChange], notes: [note], engagements: [engagement] }`       |
+| `PATCH /deals/:id`                  | any of `title, valueCents, nextStep, nextDate`                                                                     | `200 { deal }`                                                                         |
+| `POST /deals/:id/stage`             | `{ stage, lostReason?, lostNote? }`                                                                                | `200 { deal, history }`                                                                |
+| `DELETE /deals/:id`                 |                                                                                                                    | `200 {}` (its engagements, time and invoices go too; its notes stay, unlinked)         |
+| `POST /notes`                       | `{ clientId, dealId?, kind?, body, at? }`                                                                          | `201 { note }`                                                                         |
+| `PATCH /notes/:id`                  | any of `kind, body, at, dealId` (`dealId: null` unlinks)                                                           | `200 { note }`                                                                         |
+| `DELETE /notes/:id`                 |                                                                                                                    | `200 {}`                                                                               |
+| `GET /engagements?dealId=&date=`    |                                                                                                                    | `200 { week, engagements: [engagement] }` (newest `startDate` first)                   |
+| `POST /engagements?date=`           | `{ dealId, title?, billing, rateCents?, totalCents?, startDate, endDate? }`                                        | `201 { engagement }`                                                                   |
+| `GET /engagements/:id?date=`        |                                                                                                                    | `200 { week, engagement, weeks: [weekTotal], time: [timeEntry], invoices: [invoice] }` |
+| `PATCH /engagements/:id?date=`      | any create field except `dealId`                                                                                   | `200 { engagement }`                                                                   |
+| `DELETE /engagements/:id`           |                                                                                                                    | `200 {}` (its time and invoices go too)                                                |
+| `GET /time?engagementId=&from=&to=` | all optional; `from`/`to` inclusive dates                                                                          | `200 { entries: [timeEntry], totalMinutes }` (newest `date` first)                     |
+| `POST /time?date=`                  | `{ engagementId, date, minutes, note? }`                                                                           | `201 { entry, engagement }`                                                            |
+| `PATCH /time/:id?date=`             | any of `date, minutes, note`                                                                                       | `200 { entry, engagement }`                                                            |
+| `DELETE /time/:id?date=`            |                                                                                                                    | `200 { engagement }`                                                                   |
+| `POST /invoices?date=`              | `{ engagementId, number, issuedDate, amountCents, paidDate?, note? }`                                              | `201 { invoice, engagement }`                                                          |
+| `PATCH /invoices/:id?date=`         | any of `number, issuedDate, amountCents, paidDate, note`                                                           | `200 { invoice, engagement }`                                                          |
+| `DELETE /invoices/:id?date=`        |                                                                                                                    | `200 { engagement }`                                                                   |
 
 Responses that carry an `engagement` compute its week totals for the ISO week of `?date=`.
 
@@ -134,6 +136,7 @@ Responses that carry an `engagement` compute its week totals for the ISO week of
   "workspaceRepo": null,             // later: "<org>/c001-acme-bakery-workspace"; null or owner/name
   "siteRepo": null,                  // later: "<org>/c001-acme-bakery-site"; null or owner/name
   "environment": null,               // later: the client's cloud environment name or id; null or 1-200 chars
+  "metadata": { "tier": "small" },   // always a JSON object, {} when empty (see Client metadata)
   "openDeals": 1,                    // deals in an open stage
   "createdAt": "2026-12-06T18:00:00.000Z",
   "updatedAt": "2026-12-06T18:00:00.000Z"
@@ -246,6 +249,34 @@ Responses that carry an `engagement` compute its week totals for the ISO week of
 // count = overdue + gates. overdue = open deals with nextDate before `date`.
 // gates (workflow gates waiting on Ve) is always 0 until the workflow phase.
 ```
+
+## Client metadata
+
+Every client carries **`metadata`**: a free-form JSON object (string keys, any JSON values) for whatever Ve
+decides to track later. Fields that prove useful may later become real columns.
+
+- **Always an object** in every client read (`GET /clients`, `GET /clients/:id`, and every write that returns
+  a client): never `null`, a string or an array. A client without metadata has `{}`.
+- **Create:** `metadata` is optional. Absent or `null` means `{}`.
+- **Replace:** `PATCH /clients/:id` with `metadata` stores exactly that object (`null` or `{}` clears it).
+  Without `metadata` the stored object is untouched.
+- **Merge:** `PATCH /clients/:id/metadata` with `{ "metadata": { ... } }` (required, an object) changes only
+  the top-level keys it names: a key set to `null` is deleted (deleting a missing key is not an error), any
+  other value replaces that key's value whole (nested objects are not merged). Other keys stay. An empty
+  object changes nothing but still bumps `updatedAt`. The caps apply to the merged result.
+- A `null` nested inside a value is kept as a value; only top-level `null` in a merge means "delete".
+- **Caps** (checked on the object that would be stored; nothing is stored when one fails):
+
+  | Rule                                                         | Error                                                        |
+  | ------------------------------------------------------------ | ------------------------------------------------------------ |
+  | `metadata` is not a JSON object (array, string, number, ...) | `400 { error: "invalid_field", field: "metadata" }`          |
+  | a key, at any depth, is empty or longer than 100 characters  | `400 { error: "metadata_key_invalid", field: "metadata" }`   |
+  | more than 100 top-level keys                                 | `400 { error: "metadata_too_many_keys", field: "metadata" }` |
+  | nested deeper than 8 levels (the object itself is level 1)   | `400 { error: "metadata_too_deep", field: "metadata" }`      |
+  | more than 16384 bytes as compact JSON (UTF-8)                | `413 { error: "metadata_too_large", field: "metadata" }`     |
+
+- Metadata is client data: it lives only in `consulting.db`, is never logged (logs say only that a client's
+  metadata changed), and tests use made-up keys only.
 
 ## Views
 
