@@ -135,6 +135,67 @@ export const APP_MIGRATIONS: readonly Migration[] = [
 
   // 3 (2026-12-06): free-form client metadata, a JSON object stored as TEXT; existing clients get {}.
   `ALTER TABLE consulting_clients ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';`,
+
+  // 4 (2026-12-06): workflow runs (step tracking): runs, their steps and gates (copied from the template at
+  // start), and an append-only event log. Contract "Workflow runs"; store in runs.ts.
+  `CREATE TABLE consulting_runs (
+     id          TEXT PRIMARY KEY,
+     client_id   TEXT NOT NULL REFERENCES consulting_clients (id) ON DELETE CASCADE,
+     deal_id     TEXT REFERENCES consulting_deals (id) ON DELETE SET NULL,
+     workflow_id TEXT NOT NULL,
+     version     TEXT NOT NULL,
+     status      TEXT NOT NULL,
+     started_at  TEXT NOT NULL,
+     ended_at    TEXT,
+     updated_at  TEXT NOT NULL
+   ) WITHOUT ROWID;
+   CREATE INDEX consulting_runs_client ON consulting_runs (client_id, started_at);
+   CREATE INDEX consulting_runs_deal ON consulting_runs (deal_id);
+   CREATE TABLE consulting_run_steps (
+     run_id           TEXT NOT NULL REFERENCES consulting_runs (id) ON DELETE CASCADE,
+     step_id          TEXT NOT NULL,
+     name             TEXT NOT NULL,
+     ord              INTEGER NOT NULL,
+     agents           TEXT NOT NULL DEFAULT '[]',
+     check_groups     TEXT NOT NULL DEFAULT '[]',
+     optional         INTEGER NOT NULL DEFAULT 0,
+     state            TEXT NOT NULL DEFAULT 'todo',
+     started_at       TEXT,
+     done_at          TEXT,
+     minutes          INTEGER NOT NULL DEFAULT 0,
+     note             TEXT,
+     preview_url      TEXT,
+     checks           TEXT NOT NULL DEFAULT '{}',
+     last_activity_at TEXT NOT NULL,
+     PRIMARY KEY (run_id, step_id)
+   ) WITHOUT ROWID;
+   CREATE TABLE consulting_run_gates (
+     run_id       TEXT NOT NULL REFERENCES consulting_runs (id) ON DELETE CASCADE,
+     number       INTEGER NOT NULL,
+     title        TEXT NOT NULL,
+     after_step   TEXT NOT NULL,
+     before_step  TEXT NOT NULL,
+     repeats      INTEGER NOT NULL DEFAULT 0,
+     on_send_back TEXT,
+     state        TEXT NOT NULL DEFAULT 'pending',
+     round        INTEGER NOT NULL DEFAULT 1,
+     requested_at TEXT,
+     decided_at   TEXT,
+     note         TEXT,
+     returned_to  TEXT,
+     PRIMARY KEY (run_id, number)
+   ) WITHOUT ROWID;
+   CREATE TABLE consulting_run_events (
+     id          INTEGER PRIMARY KEY,
+     run_id      TEXT NOT NULL REFERENCES consulting_runs (id) ON DELETE CASCADE,
+     at          TEXT NOT NULL,
+     actor       TEXT NOT NULL,
+     kind        TEXT NOT NULL,
+     step_id     TEXT,
+     gate_number INTEGER,
+     detail      TEXT NOT NULL DEFAULT '{}'
+   );
+   CREATE INDEX consulting_run_events_run ON consulting_run_events (run_id, id);`,
 ];
 
 export function migrateApp(db: DatabaseSync): number {
@@ -799,8 +860,8 @@ export function createStore(db: DatabaseSync, today: () => string) {
         needsNextStep: t.needsNextStep.length,
       };
     },
-    /** The tab badge: overdue follow-ups (+ workflow gates, which arrive with the workflow phase). */
-    badge(day: string) {
+    /** The tab badge: overdue follow-ups + workflow gates waiting on Ve + idle in-progress steps. */
+    badge(day: string, workflow: { gates: number; idleSteps: number }) {
       const overdue = n(
         one(
           `SELECT COUNT(*) AS c FROM consulting_deals WHERE stage IN ('lead','talking','proposal_sent','active')
@@ -808,8 +869,8 @@ export function createStore(db: DatabaseSync, today: () => string) {
           day,
         )?.c,
       );
-      const gates = 0;
-      return { date: day, count: overdue + gates, overdue, gates };
+      const { gates, idleSteps } = workflow;
+      return { date: day, count: overdue + gates + idleSteps, overdue, gates, idleSteps };
     },
   };
 }

@@ -2,8 +2,10 @@ import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Router } from "express";
+import type { IncomingMessage } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import type { AppKv } from "./kv";
+import type { Caller, OperatorRoute } from "./operator";
 
 /**
  * What the core hands each app's router factory. Apps never open their own
@@ -34,6 +36,11 @@ export interface AppContext {
    * timings only: never text from requests or stored data, never personal data.
    */
   log(msg: string): void;
+  /**
+   * Who made this request: "owner" (Tailscale identity + CSRF, the default) or "operator" (the app's narrow
+   * operator key, only on the routes the app declared in `defineAppRouter(factory, { operatorRoutes })`).
+   */
+  caller(req: IncomingMessage): Caller;
 }
 
 const ENV_NAME = /^COMMONS_[A-Z0-9_]+$/;
@@ -48,16 +55,29 @@ export function createEnvReader(source: NodeJS.ProcessEnv = process.env): AppCon
 }
 
 /** An app's server module (server/src/apps/<id>/routes.ts) default-exports one of these. */
-export type AppRouterFactory = (ctx: AppContext) => Router;
+export type AppRouterFactory = ((ctx: AppContext) => Router) & {
+  /** Routes a narrow operator key may call (core enforces it; see src/core/operator.ts). */
+  readonly operatorRoutes?: readonly OperatorRoute[];
+};
 
-/** Identity helper so app routers are type-checked where they are written. */
-export function defineAppRouter(factory: AppRouterFactory): AppRouterFactory {
-  return factory;
+export interface AppRouterOptions {
+  /** Routes (relative to the app's mount) that the app's operator key may call. Default: none. */
+  operatorRoutes?: readonly OperatorRoute[];
+}
+
+/** Identity helper so app routers are type-checked where they are written (plus optional operator routes). */
+export function defineAppRouter(
+  factory: (ctx: AppContext) => Router,
+  options: AppRouterOptions = {},
+): AppRouterFactory {
+  const routes = options.operatorRoutes ?? [];
+  return Object.assign((ctx: AppContext) => factory(ctx), { operatorRoutes: routes });
 }
 
 export interface DiscoveredApp {
   id: string;
   createRouter: AppRouterFactory;
+  operatorRoutes: readonly OperatorRoute[];
 }
 
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -86,7 +106,8 @@ export async function discoverApps(appsDir: string): Promise<DiscoveredApp[]> {
     if (typeof mod.default !== "function") {
       throw new Error(`apps/${id}/routes must default-export a router factory`);
     }
-    apps.push({ id, createRouter: mod.default as AppRouterFactory });
+    const createRouter = mod.default as AppRouterFactory;
+    apps.push({ id, createRouter, operatorRoutes: createRouter.operatorRoutes ?? [] });
   }
   return apps;
 }

@@ -456,6 +456,7 @@ describe("consulting routes", () => {
       count: 1,
       overdue: 1,
       gates: 0,
+      idleSteps: 0,
     });
     expect((await call("GET", "/badge?date=2026-12-31")).body.count).toBe(3);
     expect((await call("GET", "/badge?date=nope")).body).toEqual({ ok: false, error: "invalid_date" });
@@ -542,7 +543,9 @@ describe("consulting migration 2", () => {
     ).run(at, at, at);
 
     const { store } = createConsultingRouter({ db, env: () => undefined });
-    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(
+      APP_MIGRATIONS.length,
+    );
     expect(store.listClients().map((c) => c.id)).toEqual(["c001-made-up-ltd", "c002-second-person"]);
     expect(store.getDeal("dl_0000000000000001")?.clientId).toBe("c001-made-up-ltd");
     expect(store.getNote("nt_0000000000000001")).toMatchObject({
@@ -707,7 +710,9 @@ describe("consulting migration 3", () => {
     db.prepare("UPDATE consulting_counters SET value = 1 WHERE name = 'client'").run();
 
     const { store } = createConsultingRouter({ db, env: () => undefined });
-    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(
+      APP_MIGRATIONS.length,
+    );
     expect(store.getClient("c001-old-one")?.metadata).toEqual({});
     expect(db.prepare("SELECT metadata FROM consulting_clients").all()).toEqual([{ metadata: "{}" }]);
   });

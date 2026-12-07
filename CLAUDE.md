@@ -26,7 +26,10 @@ working on that app.
   disallowed `Origin` is refused. `/api/health` is open; `/api/session` and
   everything under `/api/apps/` need the owner's Tailscale identity; writes
   also need an allowed Origin and the CSRF token. Apps never do their own auth
-  and never weaken these checks.
+  and never weaken these checks. The one exception is a **narrow operator key**
+  (`src/core/operator.ts`): core lets a bearer key reach only the routes an app
+  declares in `defineAppRouter(factory, { operatorRoutes })` (today: consulting's
+  workflow runs); only its SHA-256 is configured.
 - The server listens on 127.0.0.1 only; that is why the identity headers can be
   trusted. Never bind it elsewhere. The owner login is config (env or
   `tailscale status`), never in the repo.

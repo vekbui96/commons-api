@@ -1,6 +1,6 @@
 import { Router, type NextFunction, type Request, type Response } from "express";
 import type { DatabaseSync } from "node:sqlite";
-import { defineAppRouter } from "../../core";
+import { defineAppRouter, type Caller, type OperatorRoute } from "../../core";
 import {
   asBody,
   BILLING,
@@ -33,6 +33,39 @@ import {
   type Stage,
 } from "./model";
 import { createStore, migrateApp, type Engagement, type Patch, type Store } from "./store";
+import { createRunStore, RunError, type StepPatch } from "./runs";
+import {
+  DECISIONS,
+  minutesChange,
+  parseRunStart,
+  previewUrl,
+  RUN_ID,
+  RUN_STATUSES,
+  STEP_STATES,
+  WORKFLOW_LIMITS,
+  type Decision,
+  type RunStatus,
+  type StepState,
+} from "./workflow";
+
+/**
+ * The routes the operator key may call (contract "Operator key"): the workflow-run routes only, never client
+ * fields, deals, money, notes, metadata, Today/summary/badge or run deletion. Core enforces this list before
+ * the router runs; the router checks it again.
+ */
+export const OPERATOR_ROUTES: readonly OperatorRoute[] = [
+  { method: "GET", path: /^\/clients\/[^/]+\/runs\/?$/ },
+  { method: "POST", path: /^\/clients\/[^/]+\/runs\/?$/ },
+  { method: "GET", path: /^\/clients\/[^/]+\/workflow-events\/?$/ },
+  { method: "GET", path: /^\/runs\/[^/]+\/?$/ },
+  { method: "PATCH", path: /^\/runs\/[^/]+\/?$/ },
+  { method: "PATCH", path: /^\/runs\/[^/]+\/steps\/[^/]+\/?$/ },
+  { method: "POST", path: /^\/runs\/[^/]+\/gates\/[^/]+\/(?:request|decision)\/?$/ },
+  { method: "POST", path: /^\/runs\/[^/]+\/events\/?$/ },
+];
+
+/** Default hours after which an in-progress step with no change counts as idle. */
+export const DEFAULT_IDLE_HOURS = 72;
 
 /** The private Commons origin: the only browser origin these routes accept (plus loopback). */
 export const PRIVATE_ORIGIN = "https://server-pc.tail0e4194.ts.net:8445";
@@ -43,6 +76,8 @@ export interface ConsultingDeps {
   env: (name: string) => string | undefined;
   now?: () => Date;
   log?: (msg: string) => void;
+  /** Who made the request (core's ctx.caller). Default: the owner. */
+  caller?: (req: Request) => Caller;
 }
 
 class HttpError extends Error {
@@ -62,6 +97,14 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
   const today = () => localDate(deps.now?.() ?? new Date());
   const store = createStore(deps.db, today);
   const privateOrigin = deps.env("COMMONS_CONSULTING_PRIVATE_ORIGIN") ?? PRIVATE_ORIGIN;
+  const callerOf = deps.caller ?? (() => "owner" as const);
+  const runs = createRunStore(deps.db, {
+    now: () => deps.now?.() ?? new Date(),
+    idleHours: () => {
+      const v = Number(deps.env("COMMONS_CONSULTING_STEP_IDLE_HOURS"));
+      return Number.isFinite(v) && v > 0 ? v : DEFAULT_IDLE_HOURS;
+    },
+  });
 
   const router = Router();
   router.use((req, res, next) => {
@@ -69,6 +112,14 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     const origin = req.headers.origin;
     if (origin !== undefined && origin !== privateOrigin && !LOOPBACK_ORIGIN.test(origin)) {
       res.status(403).json({ ok: false, error: "origin_not_allowed" });
+      return;
+    }
+    // Defence in depth: core already limits the operator key to OPERATOR_ROUTES.
+    if (
+      callerOf(req) === "operator" &&
+      !OPERATOR_ROUTES.some((r) => r.method === req.method && r.path.test(req.path))
+    ) {
+      res.status(403).json({ ok: false, error: "operator_scope" });
       return;
     }
     // Checked before any handler, so a write is never committed and then answered 400.
@@ -90,6 +141,8 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         if (err instanceof FieldError)
           res.status(err.status).json({ ok: false, error: err.code, field: err.field });
         else if (err instanceof HttpError) res.status(err.status).json({ ok: false, error: err.code });
+        else if (err instanceof RunError)
+          res.status(err.status).json({ ...err.extra, ok: false, error: err.code });
         else next(err);
       }
     };
@@ -131,11 +184,14 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
   // ----- today, summary, badge -----
   router.get(
     "/today",
-    handle((req) => store.today(dayParam(req))),
+    handle((req) => ({ ...store.today(dayParam(req)), ...runs.attention() })),
   );
   router.get(
     "/badge",
-    handle((req) => store.badge(dayParam(req))),
+    handle((req) => {
+      const a = runs.attention();
+      return store.badge(dayParam(req), { gates: a.gatesWaiting.length, idleSteps: a.idleSteps.length });
+    }),
   );
   router.get(
     "/summary",
@@ -621,6 +677,144 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     }),
   );
 
+  // ----- workflow runs (contract "Workflow runs"; the operator key reaches only OPERATOR_ROUTES) -----
+  const actor = (req: Request) => callerOf(req);
+  const run = (id: string) => {
+    const v = RUN_ID.test(id) ? runs.get(id) : null;
+    if (!v) throw notFound();
+    return v;
+  };
+  const runOut = (id: string) => {
+    const v = run(id);
+    return { run: v.run, steps: v.steps, gates: v.gates, events: runs.events(id) };
+  };
+  const gateNumber = (req: Request) => {
+    const raw = param(req, "number");
+    if (!/^[1-9]\d?$/.test(raw)) throw notFound();
+    return Number(raw);
+  };
+  router.get(
+    "/clients/:id/runs",
+    handle((req) => ({ runs: runs.listForClient(client(param(req, "id")).id) })),
+  );
+  router.post(
+    "/clients/:id/runs",
+    handle((req) => {
+      const c = client(param(req, "id"));
+      const b = body(req);
+      let dealId: string | null = null;
+      if (has(b, "dealId") && b.dealId !== null) {
+        if (actor(req) === "operator") throw new FieldError("dealId", "operator_not_allowed", 403);
+        dealId = idField(b, "dealId", "deal") ?? null;
+        const d = dealId ? store.getDeal(dealId) : null;
+        if (!d || d.clientId !== c.id) throw new FieldError("dealId");
+      }
+      const start = parseRunStart(b);
+      const v = runs.create(c.id, dealId, start, actor(req));
+      log(`run started ${v.run.id} for ${c.id} (${start.workflowId}) by ${actor(req)}`);
+      return runOut(v.run.id);
+    }, 201),
+  );
+  router.get(
+    "/clients/:id/workflow-events",
+    handle((req) => {
+      const c = client(param(req, "id"));
+      const raw = query(req, "limit");
+      let limit = WORKFLOW_LIMITS.eventsDefault;
+      if (raw !== undefined) {
+        if (!/^\d{1,3}$/.test(raw) || Number(raw) < 1 || Number(raw) > WORKFLOW_LIMITS.eventsMax)
+          throw new FieldError("limit");
+        limit = Number(raw);
+      }
+      return { events: runs.clientEvents(c.id, limit) };
+    }),
+  );
+  router.get(
+    "/runs/:runId",
+    handle((req) => runOut(param(req, "runId"))),
+  );
+  router.patch(
+    "/runs/:runId",
+    handle((req) => {
+      const v = run(param(req, "runId"));
+      const to = oneOf(body(req), "status", RUN_STATUSES, { required: true }) as RunStatus;
+      const out = runs.setStatus(v.run.id, to, actor(req));
+      log(`run ${v.run.id} ${v.run.status} -> ${to} by ${actor(req)}`);
+      return { run: out.run };
+    }),
+  );
+  router.patch(
+    "/runs/:runId/steps/:stepId",
+    handle((req) => {
+      const v = run(param(req, "runId"));
+      const stepId = param(req, "stepId");
+      if (!v.steps.some((x) => x.id === stepId)) throw notFound();
+      const b = body(req);
+      const state = oneOf(b, "state", STEP_STATES);
+      if (state === null) throw new FieldError("state");
+      const patch: StepPatch = {};
+      if (state !== undefined) patch.state = state as StepState;
+      const m = minutesChange(b);
+      if (m) patch.minutes = m;
+      const note = text(b, "note", WORKFLOW_LIMITS.stepNote);
+      if (note !== undefined) patch.note = note;
+      const url = previewUrl(b);
+      if (url !== undefined) patch.previewUrl = url;
+      if (has(b, "checks")) patch.checks = b.checks;
+      const out = runs.patchStep(v.run.id, stepId, patch, actor(req));
+      log(`run ${v.run.id} step ${stepId} updated by ${actor(req)}`);
+      return { run: out.run, step: out.steps.find((x) => x.id === stepId) };
+    }),
+  );
+  router.post(
+    "/runs/:runId/gates/:number/request",
+    handle((req) => {
+      const v = run(param(req, "runId"));
+      const number = gateNumber(req);
+      if (!v.gates.some((g) => g.number === number)) throw notFound();
+      const note = text(body(req), "note", WORKFLOW_LIMITS.decisionNote) ?? null;
+      const out = runs.requestGate(v.run.id, number, note, actor(req));
+      log(`run ${v.run.id} gate ${number} requested by ${actor(req)}`);
+      return { run: out.run, gate: out.gates.find((g) => g.number === number) };
+    }),
+  );
+  router.post(
+    "/runs/:runId/gates/:number/decision",
+    handle((req) => {
+      const v = run(param(req, "runId"));
+      const number = gateNumber(req);
+      if (!v.gates.some((g) => g.number === number)) throw notFound();
+      const b = body(req);
+      const decision = oneOf(b, "decision", DECISIONS, { required: true }) as Decision;
+      const note = text(b, "note", WORKFLOW_LIMITS.decisionNote) ?? null;
+      let returnTo: string | null | undefined;
+      if (has(b, "returnTo") && b.returnTo !== null) {
+        if (typeof b.returnTo !== "string") throw new FieldError("returnTo");
+        returnTo = b.returnTo;
+      }
+      const out = runs.decideGate(v.run.id, number, decision, note, returnTo, actor(req));
+      log(`run ${v.run.id} gate ${number} ${decision} by ${actor(req)}`);
+      return { run: out.run, gate: out.gates.find((g) => g.number === number), steps: out.steps };
+    }),
+  );
+  router.post(
+    "/runs/:runId/events",
+    handle((req) => {
+      const v = run(param(req, "runId"));
+      const message = text(body(req), "message", WORKFLOW_LIMITS.message, { required: true }) as string;
+      return { event: runs.addNote(v.run.id, message, actor(req)) };
+    }, 201),
+  );
+  router.delete(
+    "/runs/:runId",
+    handle((req) => {
+      const v = run(param(req, "runId"));
+      runs.delete(v.run.id);
+      log(`run deleted ${v.run.id}`);
+      return {};
+    }),
+  );
+
   return { router, store };
 }
 
@@ -633,5 +827,6 @@ function offsite(env: (name: string) => string | undefined): boolean {
 }
 
 export default defineAppRouter(
-  ({ ownDb, env, log }) => createConsultingRouter({ db: ownDb(), env, log }).router,
+  ({ ownDb, env, log, caller }) => createConsultingRouter({ db: ownDb(), env, log, caller }).router,
+  { operatorRoutes: OPERATOR_ROUTES },
 );

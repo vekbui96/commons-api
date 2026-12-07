@@ -6,6 +6,7 @@ import { createKv } from "./core/kv";
 import { appPrefix, createEnvReader, type DiscoveredApp } from "./core/apps";
 import { originGuard, requireCsrf, requireOwner, type SecurityConfig } from "./core/security";
 import { APP_NAME, silentLogger, VERSION, type Logger } from "./core/log";
+import { callerOf, loadOperatorKeys, operatorOrOwner } from "./core/operator";
 import { accessLog, healthHandler, requestId } from "../vendor/node-kit/index.ts";
 
 export interface ServerDeps {
@@ -102,7 +103,15 @@ export function createServer({
     });
   });
 
-  server.use("/api/apps", ...owner, express.json({ limit: "1mb" }));
+  // Narrow operator keys (src/core/operator.ts): a request with an Authorization header is checked there and
+  // reaches only its app's declared routes; every other request goes through the owner chain.
+  const operator = loadOperatorKeys(env, apps);
+  for (const warning of operator.warnings) log.warn(warning);
+  server.use(
+    "/api/apps",
+    operatorOrOwner({ keys: operator.keys, publicHost: () => security.publicHost, log }, owner),
+    express.json({ limit: "1mb" }),
+  );
   const readEnv = createEnvReader(env);
   for (const app of apps) {
     const appLog = log.child({ appId: app.id });
@@ -113,6 +122,7 @@ export function createServer({
       ownDb: () => appDbs.open(app.id),
       env: readEnv,
       log: (msg) => appLog.info(msg),
+      caller: callerOf,
     });
     server.use(appPrefix(app.id), router);
   }

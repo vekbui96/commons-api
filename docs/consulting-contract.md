@@ -517,7 +517,7 @@ Small example (made-up), starting a run from the `small-business-website` templa
 //   step_preview   { url }                         (url null when cleared)
 //   step_checks    { set: { group: result }, removed: [group] }
 //   step_reopened  { from }                        (by a send-back)
-//   gate_requested { round }
+//   gate_requested { round, note }                  (note: the request's note or null)
 //   gate_approved  { round, note }
 //   gate_sent_back { round, returnTo, note }
 //   gate_reset     { round }                       (an approved gate back to pending by a later send-back)
