@@ -7,9 +7,12 @@ both, in the same piece of work. The Commons shell repo (`vekbui96/commons`) hol
 contract, not this file. Plan and Ve's decisions: `D:\projects\plans\2026-12-05-consulting\README.md`.
 
 Status: **phase 1, 2026-12-06** (replaces the 2026-12-05 draft in `docs/api-contract.md`). Phase 1 is the
-tab only: clients, pipeline, next steps, notes, engagements, time, tracked invoices. No workflow runs, no
-client planes, no AI. **Client metadata** (free-form `metadata` object on every client) was added on
-2026-12-06; the change is additive.
+tab only: clients, pipeline, next steps, notes, engagements, time, tracked invoices. No client planes, no AI.
+**Client metadata** (free-form `metadata` object on every client) was added on 2026-12-06; the change is
+additive. **Workflow runs** (step tracking: steps, gates, check results, preview links, Ve's minutes, an event
+log) and the **operator key** were added later on 2026-12-06; also additive (`badge` gained `idleSteps`,
+`today` gained `gatesWaiting` and `idleSteps`). Runs are **tracked, never launched**: Ve runs each step himself
+in his own Claude Code session (plan decision "No automated Claude runs on client work for now").
 
 ## Where it runs and who may call it
 
@@ -17,9 +20,11 @@ client planes, no AI. **Client metadata** (free-form `metadata` object on every 
   `https://server-pc.tail0e4194.ts.net:8445` (same origin as the shell that loads the element, so calls are
   relative: `/api/apps/consulting/...`). Tailnet only, through `tailscale serve`; **never Funnel**, never on
   the public gateway (`commons-public`), never called from the public Pages build.
-- **Owner only.** The Commons core checks the owner's Tailscale identity before this app runs:
-  `401 identity_required`, `403 not_owner | self_request | wrong_host | not_via_tailscale`,
-  `503 identity_not_ready` (see `docs/api-contract.md` "Identity" in commons-api for the full table).
+- **Owner only**, with one narrow exception. The Commons core checks the owner's Tailscale identity before
+  this app runs: `401 identity_required`, `403 not_owner | self_request | wrong_host | not_via_tailscale`,
+  `503 identity_not_ready` (see `docs/api-contract.md` "Identity" in commons-api for the full table). The
+  exception is the **operator key** (see "Operator key" below): a bearer token that reaches only the
+  workflow-run routes, for the Consulting operator agent in Ve's own Claude Code sessions.
 - **Writes** (`POST`, `PATCH`, `DELETE`) also need an allowed `Origin` (`403 origin_required`) and the CSRF
   token in **`X-Commons-Token`** (`403 csrf_token_invalid`). The token comes from `GET /api/session`
   (`{ ok, login, csrfToken }`); it changes when the API restarts, so on `csrf_token_invalid` fetch a new
@@ -48,7 +53,8 @@ client planes, no AI. **Client metadata** (free-form `metadata` object on every 
     company): accents are dropped, the text is lowercased, runs of other characters become `-`, and it is
     cut to 24 characters at a `-` where possible (`client` if nothing is left). **The id never changes**,
     not even when the client is renamed. Pattern: `^c\d{3,}-[a-z0-9]+(-[a-z0-9]+)*$`.
-  - others: `dl_`, `nt_`, `en_`, `te_`, `iv_` + 16 hex (deals, notes, engagements, time entries, invoices).
+  - others: `dl_`, `nt_`, `en_`, `te_`, `iv_`, `wr_` + 16 hex (deals, notes, engagements, time entries,
+    invoices, workflow runs).
   - An unknown or malformed id in the path: `404 not_found`.
 - **Validation:** `400 invalid_field` with `field` naming the first bad field. That covers a wrong type, an
   empty required string, a string that is too long, a bad date or amount, or an unknown enum value. Unknown
@@ -88,15 +94,15 @@ All paths are relative to `/api/apps/consulting`.
 
 | Method + path                       | Body / query                                                                                                       | Success                                                                                |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| `GET /today?date=`                  |                                                                                                                    | `200 { date, overdue, dueToday, needsNextStep }` (arrays of `deal`)                    |
+| `GET /today?date=`                  |                                                                                                                    | `200 { date, overdue, dueToday, needsNextStep, gatesWaiting, idleSteps }`              |
 | `GET /summary?date=`                |                                                                                                                    | `200 { summary }`                                                                      |
-| `GET /badge?date=`                  |                                                                                                                    | `200 { date, count, overdue, gates }`                                                  |
+| `GET /badge?date=`                  |                                                                                                                    | `200 { date, count, overdue, gates, idleSteps }`                                       |
 | `GET /clients`                      |                                                                                                                    | `200 { clients: [client] }` (by name)                                                  |
 | `POST /clients`                     | `{ name, company?, source?, email?, phone?, contact?, slug?, workspaceRepo?, siteRepo?, environment?, metadata? }` | `201 { client }`                                                                       |
 | `GET /clients/:id`                  |                                                                                                                    | `200 { client, deals: [deal], notes: [note] }`                                         |
 | `PATCH /clients/:id`                | any create field except `slug`; `metadata` **replaces** the whole object                                           | `200 { client }`                                                                       |
 | `PATCH /clients/:id/metadata`       | `{ metadata: { key: value \| null } }`: **merges** top-level keys, `null` deletes a key                            | `200 { client }`                                                                       |
-| `DELETE /clients/:id`               |                                                                                                                    | `200 {}` (its deals, notes, engagements, time and invoices go too)                     |
+| `DELETE /clients/:id`               |                                                                                                                    | `200 {}` (its deals, notes, engagements, time, invoices and workflow runs go too)      |
 | `GET /deals?stage=&clientId=`       | `stage`: a stage, `open` or `closed`                                                                               | `200 { deals: [deal] }` (newest `updatedAt` first)                                     |
 | `POST /deals`                       | `{ clientId, title, valueCents?, stage?, nextStep?, nextDate? }`                                                   | `201 { deal }`                                                                         |
 | `GET /deals/:id?date=`              |                                                                                                                    | `200 { deal, history: [stageChange], notes: [note], engagements: [engagement] }`       |
@@ -119,7 +125,9 @@ All paths are relative to `/api/apps/consulting`.
 | `PATCH /invoices/:id?date=`         | any of `number, issuedDate, amountCents, paidDate, note`                                                           | `200 { invoice, engagement }`                                                          |
 | `DELETE /invoices/:id?date=`        |                                                                                                                    | `200 { engagement }`                                                                   |
 
-Responses that carry an `engagement` compute its week totals for the ISO week of `?date=`.
+Responses that carry an `engagement` compute its week totals for the ISO week of `?date=`. The workflow-run
+endpoints are listed in "Workflow runs" below. Deleting a deal keeps its workflow runs (their `dealId` becomes
+`null`).
 
 ## Shapes
 
@@ -245,9 +253,9 @@ Responses that carry an `engagement` compute its week totals for the ISO week of
 }
 
 // badge (GET /badge): the tab badge, like Ops's "needs you" count
-{ "date": "2026-12-06", "count": 1, "overdue": 1, "gates": 0 }
-// count = overdue + gates. overdue = open deals with nextDate before `date`.
-// gates (workflow gates waiting on Ve) is always 0 until the workflow phase.
+{ "date": "2026-12-06", "count": 3, "overdue": 1, "gates": 1, "idleSteps": 1 }
+// count = overdue + gates + idleSteps. overdue = open deals with nextDate before `date`.
+// gates = gates waiting on Ve; idleSteps = in-progress steps idle past the threshold (see "Workflow runs").
 ```
 
 ## Client metadata
@@ -283,12 +291,298 @@ decides to track later. Fields that prove useful may later become real columns.
 - **Today:** over open deals: `overdue` = `nextDate` before `date` (oldest first), `dueToday` = `nextDate`
   equal to `date`, `needsNextStep` = open deals with `needsNextStep: true` (oldest `updatedAt` first). A
   deal can be both overdue and in `needsNextStep` (a date with no step text). Closed deals never appear.
+  Plus, from workflow runs: `gatesWaiting` (array of `waitingGate`, longest waiting first) and `idleSteps`
+  (array of `idleStep`, longest idle first); see "Workflow runs".
 - **Summary strip:** `openDeals` + `openValueCents`, `minutesThisMonth`, `owedCents`.
 - **Badge:** poll `GET /badge` (e.g. when the tab gains focus, at most once a minute) and emit the element's
   count event from `count`.
 - **Hours:** `engagement.totals.weekMinutes` for this week; `weeks` on `GET /engagements/:id` for earlier
   weeks.
 - **Money per engagement:** `engagement.totals` (`invoicedCents`, `paidCents`, `owedCents`).
+
+## Workflow runs (step tracking)
+
+A client can have **workflow runs**: one run is one pass of a workflow template (for example
+`small-business-website` at a pinned version) for that client. The tab and the operator agent **track** the
+run: step states, Ve's minutes per step, notes, check results, preview links and Ve's gate decisions. Nothing
+here starts an agent or runs anything.
+
+The API is **template-agnostic**. Templates live in the private repo `vekbui96/consulting-workflows`
+(`workflows/<id>/workflow.ts`, versions pinned by tags such as `small-business-website/v1.1.0`). Whoever starts
+a run (the tab, or the operator agent) sends the template's steps and gates in the start request; the API
+stores that copy with the run and never reads the template itself. A later template change never alters a
+running run.
+
+### Rules
+
+- **Run status:** `active` | `paused` | `done` | `cancelled`. Moves (`PATCH /runs/:runId`, anything else is
+  `409 invalid_transition`, the same status `409 same_status`):
+
+  | From        | To                            |
+  | ----------- | ----------------------------- |
+  | `active`    | `paused`, `done`, `cancelled` |
+  | `paused`    | `active`, `done`, `cancelled` |
+  | `done`      | `active` (reopen)             |
+  | `cancelled` | (none)                        |
+
+  `done` needs every non-optional step `done` or `skipped` (`409 steps_open`). `done` and `cancelled` set
+  `endedAt`; reopening clears it.
+
+- **One open run per workflow per client:** starting a run while the client has an `active` or `paused` run of
+  the same `workflowId` is `409 run_already_active`.
+- **Step and gate writes need an `active` run** (`409 run_not_active`). Appending a free note event works in
+  any status.
+- **Step state:** `todo` | `in_progress` | `done` | `skipped`, any move allowed, except:
+  - **A step at or after a gate that is not approved cannot be started:** moving a step to `in_progress`,
+    `done` or `skipped` while any gate whose `beforeStep` is at or before it (by `order`) is `pending` or
+    `sent_back` is **`409 { ok: false, error: "gate_pending", gate: <number> }`** (the lowest such gate).
+    Moving a step back to `todo` is always allowed.
+  - `startedAt` is set the first time a step leaves `todo` for `in_progress` or `done` (kept after that);
+    `doneAt` is set on `done` and cleared when the step leaves `done`.
+- **Minutes (Ve's time on the step):** `addMinutes` (`1`-`1440`) adds to the step's total; `minutes`
+  (`0`-`100000`) sets the total (corrections). Not both in one request (`400 invalid_field`, `field: "minutes"`).
+  A run's `totalMinutes` is the sum over its steps: the time-per-template picture.
+- **Preview URL:** absolute `http:` or `https:` URL, at most 2000 characters, no user name or password in it;
+  `null` or `""` clears it. Anything else: `400 invalid_field`, `field: "previewUrl"`.
+- **Check results** (`checks` on a step): an object keyed by check group id
+  (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters). A PATCH **merges** by group: `{ "<group>": { result,
+summary? } }` sets that group (stamped with `at`), `{ "<group>": null }` removes it, other groups stay.
+  `result` is `pass` | `fail` | `warn` | `manual_ok`; `summary` is optional text, at most 1000 characters.
+  When the step was started with a `checkGroups` list, only those ids are accepted
+  (`400 invalid_field`, `field: "checks"`). Caps on the merged result: at most 30 groups
+  (`400 invalid_field`), at most 8192 bytes as compact JSON (`413 { error: "checks_too_large", field:
+"checks" }`). Nothing is stored when a cap fails.
+- **Gates:** `pending` | `approved` | `sent_back`, plus a `round` (starts at `1`).
+  - **Request** (`POST /runs/:runId/gates/:number/request`): asks Ve to decide. From `pending` it sets
+    `requestedAt`; from `sent_back` it goes back to `pending` with `round + 1`; from `approved` it is allowed
+    only when the gate `repeats` (a new round: `pending`, `round + 1`), else `409 gate_already_approved`.
+  - **Decision** (`POST /runs/:runId/gates/:number/decision`), from `pending` or `sent_back`
+    (`approved` is `409 gate_already_approved`):
+    - `approved`: needs the gate's `afterStep` to be `done` or `skipped` (`409 gate_not_ready`). Steps from
+      `beforeStep` on can start (if no later gate blocks them).
+    - `sent_back`: `returnTo` is a step id at or before `afterStep` (`400 invalid_field`, `field: "returnTo"`);
+      absent, the gate's `onSendBack` is used, and with neither it is `400 invalid_field`. **The target step is
+      reopened:** it and every step after it up to `afterStep` that is `done` or `skipped` goes back to `todo`
+      (`doneAt` cleared). Any other gate that is `approved` and whose `beforeStep` lies after `returnTo` and at
+      or before `afterStep` goes back to `pending` (its work is being redone, so it must be approved again).
+      `returnedTo` records the target.
+    - `decidedAt` is set and `note` (optional, at most 2000 characters) is stored with the decision.
+- **Waiting on Ve:** a gate is `waiting` when its run is `active`, it is `pending`, and it was requested or
+  its `afterStep` is `done` or `skipped`. These are the badge's `gates` and Today's `gatesWaiting`.
+- **Idle steps (nothing fails silently):** a step is `idle` when its run is `active`, it is `in_progress`, and
+  nothing changed on it for longer than the threshold (`COMMONS_CONSULTING_STEP_IDLE_HOURS`, default `72`
+  hours; measured from the step's `lastActivityAt`). These are the badge's `idleSteps` and Today's
+  `idleSteps`. Any write to the step clears it.
+- **Event log:** every change appends an event (who: `owner` or `operator`; what; when). Events are never
+  edited or deleted, except with their run or client. The client's Activity view reads them.
+- Ids: run `wr_` + 16 hex; steps are addressed by their template `id`, gates by their `number`. An unknown
+  run, step or gate in the path: `404 not_found`.
+
+### Endpoints
+
+All paths are relative to `/api/apps/consulting`. **Operator** marks the routes the operator key may call;
+every other route, in this app and outside it, refuses it (see "Operator key").
+
+| Method + path                              | Body / query                                                             | Success                                                          | Operator |
+| ------------------------------------------ | ------------------------------------------------------------------------ | ---------------------------------------------------------------- | -------- |
+| `GET /clients/:id/runs`                    |                                                                          | `200 { runs: [run] }` (newest `startedAt` first)                 | yes      |
+| `POST /clients/:id/runs`                   | `{ workflowId, version, dealId?, steps: [stepDef], gates?: [gateDef] }`  | `201 { run, steps, gates, events }`                              | yes      |
+| `GET /clients/:id/workflow-events?limit=`  | `limit` `1`-`500`, default `100`                                         | `200 { events: [event] }` (all runs of the client, newest first) | yes      |
+| `GET /runs/:runId`                         |                                                                          | `200 { run, steps, gates, events }`                              | yes      |
+| `PATCH /runs/:runId`                       | `{ status }`                                                             | `200 { run }`                                                    | yes      |
+| `PATCH /runs/:runId/steps/:stepId`         | any of `state, addMinutes, minutes, note, previewUrl, checks`            | `200 { run, step }`                                              | yes      |
+| `POST /runs/:runId/gates/:number/request`  | `{ note? }`                                                              | `200 { run, gate }`                                              | yes      |
+| `POST /runs/:runId/gates/:number/decision` | `{ decision, note?, returnTo? }` (`decision`: `approved` \| `sent_back`) | `200 { run, gate, steps }`                                       | yes      |
+| `POST /runs/:runId/events`                 | `{ message }` (1-2000 characters)                                        | `201 { event }`                                                  | yes      |
+| `DELETE /runs/:runId`                      |                                                                          | `200 {}` (its steps, gates and events go too)                    | no       |
+
+- `POST /clients/:id/runs` with `dealId` from the operator key is `403 { error: "operator_not_allowed",
+field: "dealId" }` (the operator never sees deals); the owner's `dealId` must be a deal of that client
+  (`400 invalid_field`).
+- `stepDef`: `{ id, name, order?, agents?, checkGroups?, optional? }`. 1-50 steps. `id`
+  `^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters, unique; `name` 1-200 characters; `order` an integer
+  `1`-`1000`, unique, default the step's position in the array (1-based); `agents` and `checkGroups` up to 20
+  ids each (same id pattern); `optional` a boolean (default `false`). Steps are returned by `order`.
+- `gateDef`: `{ number, title, afterStep, beforeStep, repeats?, onSendBack? }`. 0-20 gates. `number` an
+  integer `1`-`99`, unique; `title` 1-300 characters; `afterStep` and `beforeStep` step ids with
+  `afterStep`'s order lower than `beforeStep`'s; `repeats` a boolean (default `false`); `onSendBack` an
+  optional step id at or before `afterStep`.
+- `workflowId` `^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters. `version` 1-100 characters of
+  `[A-Za-z0-9._/+-]` (e.g. `1.1.0` or `small-business-website/v1.1.0`).
+- Field errors use the request's field names with an index where it helps: `steps[2].id`, `gates[0].afterStep`.
+
+Small example (made-up), starting a run from the `small-business-website` template:
+
+```jsonc
+// POST /clients/c001-acme-bakery/runs
+{
+  "workflowId": "small-business-website",
+  "version": "1.1.0",
+  "steps": [
+    { "id": "intake", "name": "Intake" },
+    { "id": "plan", "name": "Plan", "agents": ["planner", "copywriter"] },
+    { "id": "build", "name": "Build", "agents": ["site-builder", "skin-designer"] },
+    { "id": "checks", "name": "Automatic checks", "checkGroups": ["layout", "accessibility", "speed"] },
+  ],
+  "gates": [
+    {
+      "number": 1,
+      "title": "You approve the direction and copy",
+      "afterStep": "plan",
+      "beforeStep": "build",
+      "onSendBack": "plan",
+    },
+  ],
+}
+```
+
+### Shapes
+
+```jsonc
+// run
+{
+  "id": "wr_0123456789abcdef",
+  "clientId": "c001-acme-bakery",
+  "dealId": null,                     // or a deal of the same client; null when the deal is deleted
+  "workflowId": "small-business-website",
+  "version": "1.1.0",                 // the pinned template version, as sent at start
+  "status": "active",                 // active | paused | done | cancelled
+  "startedAt": "2026-12-06T18:00:00.000Z",
+  "endedAt": null,                    // set on done / cancelled
+  "updatedAt": "2026-12-06T18:00:00.000Z",
+  "totalMinutes": 95,                 // sum of the steps' minutes
+  "stepCounts": { "total": 8, "todo": 5, "inProgress": 1, "done": 2, "skipped": 0 },
+  "currentStep": "build",             // first in_progress step by order, else first todo, else null
+  "gatesWaiting": 0,                  // gates of this run waiting on Ve
+  "idleSteps": 0                      // in-progress steps of this run idle past the threshold
+}
+
+// step (in `steps`, by order)
+{
+  "id": "checks",
+  "name": "Automatic checks",
+  "order": 4,
+  "agents": ["checks-runner"],
+  "checkGroups": ["layout", "accessibility", "speed"],   // [] = any group id accepted
+  "optional": false,
+  "state": "in_progress",             // todo | in_progress | done | skipped
+  "startedAt": "2026-12-08T09:00:00.000Z",
+  "doneAt": null,
+  "minutes": 40,                      // Ve's minutes on this step
+  "note": null,                       // null or up to 4000 chars
+  "previewUrl": null,                 // null or an http(s) URL
+  "checks": {
+    "layout": { "result": "pass", "summary": "390 + 1440 clean", "at": "2026-12-08T10:00:00.000Z" },
+    "speed": { "result": "warn", "summary": null, "at": "2026-12-08T10:00:00.000Z" }
+  },
+  "blockedByGate": null,              // the gate number that stops this step from starting, or null
+  "idle": false,
+  "lastActivityAt": "2026-12-08T10:00:00.000Z"
+}
+
+// gate (in `gates`, by number)
+{
+  "number": 1,
+  "title": "You approve the direction and copy",
+  "afterStep": "plan",
+  "beforeStep": "build",
+  "repeats": false,
+  "onSendBack": "plan",               // or null
+  "state": "pending",                 // pending | approved | sent_back
+  "round": 1,
+  "requestedAt": null,                // when the operator or Ve last asked for a decision
+  "decidedAt": null,
+  "note": null,                       // the last decision's note
+  "returnedTo": null,                 // the step a send-back returned to (kept until the next decision)
+  "waiting": false                    // see "Waiting on Ve"
+}
+
+// event (in `events`, oldest first on GET /runs/:runId; newest first on /clients/:id/workflow-events)
+{
+  "id": 12,                           // increasing integer
+  "runId": "wr_0123456789abcdef",
+  "at": "2026-12-08T10:00:00.000Z",
+  "actor": "operator",                // owner | operator
+  "kind": "step_state",               // see below
+  "stepId": "checks",                 // or null
+  "gateNumber": null,                 // or a gate number
+  "detail": { "from": "todo", "to": "in_progress" }
+}
+// kinds and their detail:
+//   run_started    { workflowId, version }
+//   run_status     { from, to }
+//   step_state     { from, to }
+//   step_minutes   { added?, set?, total }
+//   step_note      { cleared: boolean }            (the text is on the step, not copied into the log)
+//   step_preview   { url }                         (url null when cleared)
+//   step_checks    { set: { group: result }, removed: [group] }
+//   step_reopened  { from }                        (by a send-back)
+//   gate_requested { round }
+//   gate_approved  { round, note }
+//   gate_sent_back { round, returnTo, note }
+//   gate_reset     { round }                       (an approved gate back to pending by a later send-back)
+//   note           { message }
+
+// waitingGate (GET /today gatesWaiting)
+{
+  "runId": "wr_…", "clientId": "c001-acme-bakery", "clientName": "Ann Example",
+  "workflowId": "small-business-website", "number": 1, "title": "You approve the direction and copy",
+  "round": 1, "since": "2026-12-08T10:00:00.000Z"    // requestedAt, else when afterStep was finished
+}
+
+// idleStep (GET /today idleSteps)
+{
+  "runId": "wr_…", "clientId": "c001-acme-bakery", "clientName": "Ann Example",
+  "workflowId": "small-business-website", "stepId": "build", "name": "Build",
+  "lastActivityAt": "2026-12-01T10:00:00.000Z", "idleHours": 120
+}
+```
+
+The owner-only Today view carries `clientName`; nothing the operator key can read carries client names or any
+other client field.
+
+## Operator key
+
+A **narrow bearer token** for the Consulting operator agent, which helps Ve operate one client's workflow in
+his own Claude Code session (plan decision 2026-12-06, option 1). It works from server-pc itself and over the
+tailnet; it is never reachable from the internet.
+
+- **Send it as `Authorization: Bearer <key>`** with no `Origin` header (the operator is never a browser) and
+  no CSRF token. Bases:
+  - on server-pc: `http://127.0.0.1:8790/api/apps/consulting`
+  - over the tailnet: `https://server-pc.tail0e4194.ts.net:8445/api/apps/consulting`
+    The owner routes' `self_request` rule does not apply to it: this key is the deliberate exception, for the
+    routes marked **Operator** above only.
+- **Scope:** only the workflow-run routes marked **Operator** in "Workflow runs". Every other path under
+  `/api/apps/` (this app's clients, deals, notes, engagements, time, invoices, metadata, today, summary, badge,
+  run deletion, and every other app) and `/api/session` refuse it. The operator never reads a client's
+  contact data, deals, money, notes or metadata. Events it writes carry `actor: "operator"`.
+- **Refusals** (core, before the app runs; `{ "ok": false, "error": "<code>" }`):
+
+  | Status | `error`                   | When                                                                                                                                    |
+  | ------ | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+  | `401`  | `operator_key_invalid`    | the header is not `Bearer <key>`, the key is wrong, or no operator key is configured                                                    |
+  | `403`  | `operator_scope`          | a valid key on a route outside its scope                                                                                                |
+  | `403`  | `operator_origin_refused` | the request carries an `Origin` header                                                                                                  |
+  | `403`  | `operator_via_funnel`     | the request came through Tailscale Funnel (`Tailscale-Funnel-Request` present)                                                          |
+  | `403`  | `operator_wrong_host`     | `Host` is neither the 8445 name nor `127.0.0.1` / `localhost`                                                                           |
+  | `429`  | `operator_rate_limited`   | more than 10 refused keys in a minute (every bearer call waits), or more than 300 calls a minute with the key; `Retry-After` in seconds |
+
+  Inside its scope the app's own answers apply as usual: an unknown client is `404 not_found`, not `401`.
+  `GET /api/session` with only the key is the owner check's usual refusal (`401`/`403`).
+
+- **Stored as a hash only:** the service has `COMMONS_CONSULTING_OPERATOR_KEY_SHA256` (hex SHA-256 of the
+  key) in its NSSM environment; the plaintext is never in a repo, a log or the service config. Comparison is
+  constant-time. Every refused call is logged (code, method, path, request id; never the key).
+- **The key file:** `%USERPROFILE%\.claude-secrets\commons-consulting-operator.key` on server-pc (one line,
+  the key; ACL: Ve's account and SYSTEM only). Written once by the mint script. To use the operator from the
+  laptop, copy that file to the same place there.
+- **Mint, rotate, revoke** (commons-api `scripts/operator-key.ps1`, elevated; dry run without `-Apply`):
+  `-Mint` (new key, refuses when one exists), `-Rotate` (new key; the old one stops working at the restart),
+  `-Revoke` (removes the hash and deletes the key file; every call is then `401`). Each one restarts the
+  service, checks health and puts the previous hash back by itself when health fails (the hash is held in
+  memory for that, never written to a backup file). `-Status` (no elevation needed for the file part) says
+  whether a key file exists and whether the service has a hash.
 
 ## Storage, backups, privacy
 

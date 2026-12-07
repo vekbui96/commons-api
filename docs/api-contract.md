@@ -103,6 +103,16 @@ repos: change it in both, in the same piece of work.
   restart the old token gets `csrf_token_invalid`, and the client fetches a new
   session and retries once.
 
+### Operator keys (narrow bearer tokens)
+
+- One exception to the owner-identity rule: an app may declare a short list of its routes that a **narrow
+  operator key** may call (`Authorization: Bearer <key>`, no `Origin`, no CSRF token). Core checks the key
+  (constant-time, against a SHA-256 hash in `COMMONS_<APP>_OPERATOR_KEY_SHA256`), refuses any route outside
+  that list (`403 operator_scope`) and every other app, rate-limits it, and logs every refusal without the key.
+  It works from server-pc itself and over the tailnet; never through Funnel.
+- Today only `consulting` has one (its workflow-run routes, for the Consulting operator agent). Its full
+  rules and error codes are in `docs/consulting-contract.md` ("Operator key"). The front end never uses it.
+
 ## Core endpoints
 
 ### `GET /api/health` (open)
