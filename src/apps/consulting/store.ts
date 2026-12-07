@@ -4,10 +4,13 @@
  */
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
+  clientId as makeClientId,
   isOpen,
   monthOf,
   newId,
+  slugify,
   STAGES,
+  TRANSITIONS,
   weekOf,
   type Billing,
   type LostReason,
@@ -15,7 +18,10 @@ import {
   type Stage,
 } from "./model";
 
-export const APP_MIGRATIONS: readonly string[] = [
+/** A migration is SQL, or a function for steps SQL alone cannot do (it runs inside the same transaction). */
+export type Migration = string | ((db: DatabaseSync) => void);
+
+export const APP_MIGRATIONS: readonly Migration[] = [
   // 1: clients, deals (+ stage history), notes, engagements, time entries, invoices.
   `CREATE TABLE consulting_clients (
      id         TEXT PRIMARY KEY,
@@ -99,6 +105,30 @@ export const APP_MIGRATIONS: readonly string[] = [
      updated_at    TEXT NOT NULL
    ) WITHOUT ROWID;
    CREATE INDEX consulting_invoices_engagement ON consulting_invoices (engagement_id);`,
+
+  // 2 (2026-12-06): stable client ids c<NNN>-<slug> from a never-reused counter, nullable links to the
+  // client's workspace repo, site repo and environment, note kinds call|email|decision|other.
+  (db) => {
+    db.exec(`ALTER TABLE consulting_clients ADD COLUMN workspace_repo TEXT;
+      ALTER TABLE consulting_clients ADD COLUMN site_repo TEXT;
+      ALTER TABLE consulting_clients ADD COLUMN environment TEXT;
+      CREATE TABLE consulting_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+      UPDATE consulting_notes SET kind = 'other' WHERE kind NOT IN ('call', 'email', 'decision', 'other');`);
+    // Re-key any clients made under migration 1 (cl_<hex>), oldest first. Children are re-pointed in
+    // the same transaction; foreign keys are checked at COMMIT.
+    db.exec("PRAGMA defer_foreign_keys = ON");
+    const old = db
+      .prepare("SELECT id, name, company FROM consulting_clients ORDER BY created_at, id")
+      .all() as { id: string; name: string; company: string | null }[];
+    let seq = 0;
+    for (const c of old) {
+      const id = makeClientId(++seq, slugify(c.company ?? c.name));
+      db.prepare("UPDATE consulting_clients SET id = ? WHERE id = ?").run(id, c.id);
+      db.prepare("UPDATE consulting_deals SET client_id = ? WHERE client_id = ?").run(id, c.id);
+      db.prepare("UPDATE consulting_notes SET client_id = ? WHERE client_id = ?").run(id, c.id);
+    }
+    db.prepare("INSERT INTO consulting_counters (name, value) VALUES ('client', ?)").run(seq);
+  },
 ];
 
 export function migrateApp(db: DatabaseSync): number {
@@ -106,7 +136,9 @@ export function migrateApp(db: DatabaseSync): number {
   for (let i = version(); i < APP_MIGRATIONS.length; i++) {
     db.exec("BEGIN");
     try {
-      db.exec(APP_MIGRATIONS[i]!);
+      const m = APP_MIGRATIONS[i]!;
+      if (typeof m === "string") db.exec(m);
+      else m(db);
       db.exec(`PRAGMA user_version = ${i + 1}`);
       db.exec("COMMIT");
     } catch (err) {
@@ -127,6 +159,9 @@ export interface Client {
   email: string | null;
   phone: string | null;
   contact: string | null;
+  workspaceRepo: string | null;
+  siteRepo: string | null;
+  environment: string | null;
   openDeals: number;
   createdAt: string;
   updatedAt: string;
@@ -139,6 +174,7 @@ export interface Deal {
   title: string;
   stage: Stage;
   open: boolean;
+  nextStages: Stage[];
   valueCents: number | null;
   lostReason: LostReason | null;
   lostNote: string | null;
@@ -233,6 +269,9 @@ function toClient(r: Row): Client {
     email: sn(r.email),
     phone: sn(r.phone),
     contact: sn(r.contact),
+    workspaceRepo: sn(r.workspace_repo),
+    siteRepo: sn(r.site_repo),
+    environment: sn(r.environment),
     openDeals: n(r.open_deals),
     createdAt: s(r.created_at),
     updatedAt: s(r.updated_at),
@@ -251,6 +290,7 @@ function toDeal(r: Row): Deal {
     title: s(r.title),
     stage,
     open,
+    nextStages: [...TRANSITIONS[stage]],
     valueCents: nn(r.value_cents),
     lostReason: sn(r.lost_reason) as LostReason | null,
     lostNote: sn(r.lost_note),
@@ -318,6 +358,16 @@ const ENGAGEMENT_SELECT = `SELECT e.*, d.client_id AS client_id, d.title AS deal
 
 export type Patch = Record<string, SQLInputValue | undefined>;
 
+export interface WeekTotal {
+  from: string;
+  to: string;
+  minutes: number;
+}
+
+export type NewClient = Omit<Client, "id" | "openDeals" | "createdAt" | "updatedAt"> & {
+  slug: string | null;
+};
+
 export function createStore(db: DatabaseSync, today: () => string) {
   const nowIso = () => new Date().toISOString();
 
@@ -370,8 +420,8 @@ export function createStore(db: DatabaseSync, today: () => string) {
     };
   };
 
-  const engagementsWhere = (where: string, ...params: SQLInputValue[]) => {
-    const week = weekOf(today());
+  const engagementsWhere = (day: string | undefined, where: string, ...params: SQLInputValue[]) => {
+    const week = weekOf(day ?? today());
     return db
       .prepare(`${ENGAGEMENT_SELECT} ${where}`)
       .all({ weekFrom: week.from, weekTo: week.to }, ...params)
@@ -385,13 +435,38 @@ export function createStore(db: DatabaseSync, today: () => string) {
       const r = one(`${CLIENT_SELECT} WHERE c.id = ?`, id);
       return r ? toClient(r) : null;
     },
-    createClient(c: Omit<Client, "id" | "openDeals" | "createdAt" | "updatedAt">): Client {
-      const id = newId("client");
+    /** Takes the next number from the client counter (never reused, even after a delete). */
+    createClient(c: NewClient): Client {
       const at = nowIso();
-      db.prepare(
-        `INSERT INTO consulting_clients (id, name, company, source, email, phone, contact, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(id, c.name, c.company, c.source, c.email, c.phone, c.contact, at, at);
+      let id = "";
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.prepare("UPDATE consulting_counters SET value = value + 1 WHERE name = 'client'").run();
+        const seq = n(one("SELECT value FROM consulting_counters WHERE name = 'client'")?.value);
+        if (seq < 1) throw new Error("consulting client counter missing");
+        id = makeClientId(seq, c.slug ?? slugify(c.company ?? c.name));
+        db.prepare(
+          `INSERT INTO consulting_clients (id, name, company, source, email, phone, contact, workspace_repo,
+             site_repo, environment, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          id,
+          c.name,
+          c.company,
+          c.source,
+          c.email,
+          c.phone,
+          c.contact,
+          c.workspaceRepo,
+          c.siteRepo,
+          c.environment,
+          at,
+          at,
+        );
+        db.exec("COMMIT");
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
       return this.getClient(id)!;
     },
     updateClient(id: string, cols: Patch) {
@@ -530,13 +605,27 @@ export function createStore(db: DatabaseSync, today: () => string) {
     },
 
     // ----- engagements -----
-    getEngagement(id: string): Engagement | null {
-      return engagementsWhere("WHERE e.id = ?", id)[0] ?? null;
+    getEngagement(id: string, day?: string): Engagement | null {
+      return engagementsWhere(day, "WHERE e.id = ?", id)[0] ?? null;
     },
-    listEngagements(dealId?: string): Engagement[] {
+    listEngagements(dealId?: string, day?: string): Engagement[] {
       return dealId
-        ? engagementsWhere("WHERE e.deal_id = ? ORDER BY e.start_date DESC, e.id", dealId)
-        : engagementsWhere("ORDER BY e.start_date DESC, e.id");
+        ? engagementsWhere(day, "WHERE e.deal_id = ? ORDER BY e.start_date DESC, e.id", dealId)
+        : engagementsWhere(day, "ORDER BY e.start_date DESC, e.id");
+    },
+    /** Minutes per ISO week with time on it, newest first. */
+    weeks(engagementId: string): WeekTotal[] {
+      const byWeek = new Map<string, WeekTotal>();
+      for (const r of all(
+        "SELECT date, SUM(minutes) AS m FROM consulting_time WHERE engagement_id = ? GROUP BY date",
+        engagementId,
+      )) {
+        const w = weekOf(s(r.date));
+        const cur = byWeek.get(w.from) ?? { ...w, minutes: 0 };
+        cur.minutes += n(r.m);
+        byWeek.set(w.from, cur);
+      }
+      return [...byWeek.values()].sort((a, b) => b.from.localeCompare(a.from));
     },
     createEngagement(x: {
       dealId: string;
@@ -675,6 +764,9 @@ export function createStore(db: DatabaseSync, today: () => string) {
           )?.m,
         );
       const t = this.today(day);
+      const money = one(`SELECT COALESCE(SUM(amount_cents), 0) AS inv,
+        COALESCE(SUM(CASE WHEN paid_date IS NOT NULL THEN amount_cents ELSE 0 END), 0) AS paid
+        FROM consulting_invoices`);
       return {
         date: day,
         openDeals: open.reduce((acc, st) => acc + byStage[st].count, 0),
@@ -682,10 +774,9 @@ export function createStore(db: DatabaseSync, today: () => string) {
         byStage,
         minutesThisMonth: minutesBetween(month.from, month.to),
         minutesThisWeek: minutesBetween(week.from, week.to),
-        owedCents: n(
-          one("SELECT COALESCE(SUM(amount_cents), 0) AS v FROM consulting_invoices WHERE paid_date IS NULL")
-            ?.v,
-        ),
+        invoicedCents: n(money?.inv),
+        paidCents: n(money?.paid),
+        owedCents: n(money?.inv) - n(money?.paid),
         paidThisMonthCents: n(
           one(
             "SELECT COALESCE(SUM(amount_cents), 0) AS v FROM consulting_invoices WHERE paid_date BETWEEN ? AND ?",
@@ -696,6 +787,18 @@ export function createStore(db: DatabaseSync, today: () => string) {
         followUpsDue: t.overdue.length + t.dueToday.length,
         needsNextStep: t.needsNextStep.length,
       };
+    },
+    /** The tab badge: overdue follow-ups (+ workflow gates, which arrive with the workflow phase). */
+    badge(day: string) {
+      const overdue = n(
+        one(
+          `SELECT COUNT(*) AS c FROM consulting_deals WHERE stage IN ('lead','talking','proposal_sent','active')
+             AND next_date IS NOT NULL AND next_date < ?`,
+          day,
+        )?.c,
+      );
+      const gates = 0;
+      return { date: day, count: overdue + gates, overdue, gates };
     },
   };
 }

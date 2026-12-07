@@ -4,6 +4,7 @@ import { defineAppRouter } from "../../core";
 import {
   asBody,
   BILLING,
+  canMove,
   cents,
   date,
   FieldError,
@@ -17,10 +18,13 @@ import {
   minutes,
   NOTE_KINDS,
   oneOf,
-  OPEN_STAGES,
+  REPO,
+  SLUG,
   STAGES,
+  START_STAGES,
   text,
   validId,
+  weekOf,
   type Billing,
   type Body,
   type Stage,
@@ -64,6 +68,12 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
       res.status(403).json({ ok: false, error: "origin_not_allowed" });
       return;
     }
+    // Checked before any handler, so a write is never committed and then answered 400.
+    const d = req.query.date;
+    if (d !== undefined && d !== "" && !isDate(d)) {
+      res.status(400).json({ ok: false, error: "invalid_date" });
+      return;
+    }
     next();
   });
 
@@ -104,8 +114,8 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     if (!d) throw notFound();
     return d;
   };
-  const engagement = (id: string) => {
-    const e = validId("engagement", id) ? store.getEngagement(id) : null;
+  const engagement = (id: string, day?: string) => {
+    const e = validId("engagement", id) ? store.getEngagement(id, day) : null;
     if (!e) throw notFound();
     return e;
   };
@@ -115,10 +125,14 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     return value;
   };
 
-  // ----- today and summary -----
+  // ----- today, summary, badge -----
   router.get(
     "/today",
     handle((req) => store.today(dayParam(req))),
+  );
+  router.get(
+    "/badge",
+    handle((req) => store.badge(dayParam(req))),
   );
   router.get(
     "/summary",
@@ -131,6 +145,12 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
   );
 
   // ----- clients -----
+  /** null/"" clears; otherwise must match the pattern. */
+  const patterned = (b: Body, key: string, max: number, re: RegExp) => {
+    const v = text(b, key, max);
+    if (typeof v === "string" && !re.test(v)) throw new FieldError(key);
+    return v;
+  };
   const clientFields = (b: Body, create: boolean): Patch => ({
     name: text(b, "name", LIMITS.name, { required: create }) ?? undefined,
     company: text(b, "company", LIMITS.short),
@@ -138,6 +158,9 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     email: text(b, "email", LIMITS.short),
     phone: text(b, "phone", LIMITS.short),
     contact: text(b, "contact", LIMITS.contact),
+    workspace_repo: patterned(b, "workspaceRepo", 140, REPO),
+    site_repo: patterned(b, "siteRepo", 140, REPO),
+    environment: text(b, "environment", LIMITS.short),
   });
   router.get(
     "/clients",
@@ -146,14 +169,20 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
   router.post(
     "/clients",
     handle((req) => {
-      const f = clientFields(body(req), true);
+      const b = body(req);
+      const f = clientFields(b, true);
+      const slug = patterned(b, "slug", LIMITS.slug, SLUG) ?? null;
       const c = store.createClient({
+        slug,
         name: f.name as string,
         company: (f.company ?? null) as string | null,
         source: (f.source ?? null) as string | null,
         email: (f.email ?? null) as string | null,
         phone: (f.phone ?? null) as string | null,
         contact: (f.contact ?? null) as string | null,
+        workspaceRepo: (f.workspace_repo ?? null) as string | null,
+        siteRepo: (f.site_repo ?? null) as string | null,
+        environment: (f.environment ?? null) as string | null,
       });
       log(`client created ${c.id}`);
       return { client: c };
@@ -214,7 +243,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
       const clientId = idField(b, "clientId", "client", { required: true }) as string;
       exists("clientId", store.getClient(clientId));
       const title = text(b, "title", LIMITS.name, { required: true }) as string;
-      const stage = oneOf(b, "stage", OPEN_STAGES) ?? "lead";
+      const stage = oneOf(b, "stage", START_STAGES) ?? "lead";
       const d = store.createDeal({
         clientId,
         title,
@@ -235,7 +264,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         deal: d,
         history: store.history(d.id),
         notes: store.notesFor({ dealId: d.id }),
-        engagements: store.listEngagements(d.id),
+        engagements: store.listEngagements(d.id, dayParam(req)),
       };
     }),
   );
@@ -260,6 +289,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
       const b = body(req);
       const to = oneOf(b, "stage", STAGES, { required: true }) as Stage;
       if (to === d.stage) throw new HttpError(409, "same_stage");
+      if (!canMove(d.stage, to)) throw new HttpError(409, "invalid_transition");
       const lostReason = to === "lost" ? oneOf(b, "lostReason", LOST_REASONS, { required: true })! : null;
       const lostNote = to === "lost" ? (text(b, "lostNote", LIMITS.note) ?? null) : null;
       store.moveDeal(d, to, lostReason, lostNote);
@@ -295,7 +325,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
       const note = store.createNote({
         clientId,
         dealId: noteDeal(b, clientId) ?? null,
-        kind: oneOf(b, "kind", NOTE_KINDS) ?? "note",
+        kind: oneOf(b, "kind", NOTE_KINDS) ?? "other",
         body: text(b, "body", LIMITS.body, { required: true }) as string,
         at: instant(b, "at") ?? new Date().toISOString(),
       });
@@ -348,7 +378,8 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     handle((req) => {
       const dealId = query(req, "dealId");
       if (dealId !== undefined && !validId("deal", dealId)) throw new FieldError("dealId");
-      return { engagements: store.listEngagements(dealId) };
+      const day = dayParam(req);
+      return { week: weekOf(day), engagements: store.listEngagements(dealId, day) };
     }),
   );
   router.post(
@@ -357,7 +388,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
       const b = body(req);
       const dealId = idField(b, "dealId", "deal", { required: true }) as string;
       const d = exists("dealId", store.getDeal(dealId));
-      if (d.stage !== "active" && d.stage !== "done") throw new HttpError(409, "deal_not_active");
+      if (d.stage !== "active") throw new HttpError(409, "deal_not_active");
       const billing = oneOf(b, "billing", BILLING, { required: true }) as Billing;
       const rateCents = cents(b, "rateCents") ?? null;
       const totalCents = cents(b, "totalCents") ?? null;
@@ -375,15 +406,18 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         endDate,
       });
       log(`engagement created ${e.id}`);
-      return { engagement: e };
+      return { engagement: store.getEngagement(e.id, dayParam(req)) };
     }, 201),
   );
   router.get(
     "/engagements/:id",
     handle((req) => {
-      const e = engagement(param(req, "id"));
+      const day = dayParam(req);
+      const e = engagement(param(req, "id"), day);
       return {
+        week: weekOf(day),
         engagement: e,
+        weeks: store.weeks(e.id),
         time: store.listTime({ engagementId: e.id }),
         invoices: store.listInvoices(e.id),
       };
@@ -423,7 +457,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         start_date: startDate,
         end_date: endDate,
       });
-      return { engagement: store.getEngagement(e.id) };
+      return { engagement: store.getEngagement(e.id, dayParam(req)) };
     }),
   );
   router.delete(
@@ -442,7 +476,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     if (!t) throw notFound();
     return t;
   };
-  const engagementOf = (id: string): Engagement => store.getEngagement(id)!;
+  const engagementOf = (id: string, req: Request): Engagement => store.getEngagement(id, dayParam(req))!;
   router.get(
     "/time",
     handle((req) => {
@@ -473,7 +507,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         minutes: minutes(b, "minutes", { required: true }) as number,
         note: text(b, "note", LIMITS.note) ?? null,
       });
-      return { entry, engagement: engagementOf(engagementId) };
+      return { entry, engagement: engagementOf(engagementId, req) };
     }, 201),
   );
   router.patch(
@@ -488,7 +522,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         minutes: minutes(b, "minutes"),
         note: text(b, "note", LIMITS.note),
       });
-      return { entry: store.getTime(t.id), engagement: engagementOf(t.engagementId) };
+      return { entry: store.getTime(t.id), engagement: engagementOf(t.engagementId, req) };
     }),
   );
   router.delete(
@@ -496,7 +530,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     handle((req) => {
       const t = timeEntry(param(req, "id"));
       store.deleteTime(t.id);
-      return { engagement: engagementOf(t.engagementId) };
+      return { engagement: engagementOf(t.engagementId, req) };
     }),
   );
 
@@ -527,7 +561,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         note: text(b, "note", LIMITS.note) ?? null,
       });
       log(`invoice recorded ${inv.id}`);
-      return { invoice: inv, engagement: engagementOf(engagementId) };
+      return { invoice: inv, engagement: engagementOf(engagementId, req) };
     }, 201),
   );
   router.patch(
@@ -553,7 +587,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         paid_date: paidDate,
         note: text(b, "note", LIMITS.note),
       });
-      return { invoice: store.getInvoice(inv.id), engagement: engagementOf(inv.engagementId) };
+      return { invoice: store.getInvoice(inv.id), engagement: engagementOf(inv.engagementId, req) };
     }),
   );
   router.delete(
@@ -561,7 +595,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     handle((req) => {
       const inv = invoice(param(req, "id"));
       store.deleteInvoice(inv.id);
-      return { engagement: engagementOf(inv.engagementId) };
+      return { engagement: engagementOf(inv.engagementId, req) };
     }),
   );
 

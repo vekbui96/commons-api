@@ -4,7 +4,8 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { createConsultingRouter, PRIVATE_ORIGIN } from "./routes";
-import { monthOf, weekOf } from "./model";
+import { APP_MIGRATIONS } from "./store";
+import { monthOf, slugify, weekOf } from "./model";
 
 // Made-up clients only: the Commons repos are public. No real names, ever.
 
@@ -76,7 +77,7 @@ describe("consulting routes", () => {
       email: null,
       openDeals: 0,
     });
-    expect(client.id).toMatch(/^cl_[0-9a-f]{16}$/);
+    expect(client.id).toBe("c001-example-co");
 
     const d = await call("POST", "/deals", {
       clientId: client.id,
@@ -300,7 +301,7 @@ describe("consulting routes", () => {
     });
     expect((await call("POST", "/clients", { name: "x".repeat(201) })).body.field).toBe("name");
     expect((await call("POST", "/clients", { name: "Ok", email: 5 })).body.field).toBe("email");
-    const ghost = await call("POST", "/deals", { clientId: "cl_0000000000000000", title: "x" });
+    const ghost = await call("POST", "/deals", { clientId: "c999-nobody", title: "x" });
     expect(ghost.body.field).toBe("clientId");
     const client = (await call("POST", "/clients", { name: "Demo Shop" })).body.client;
     expect(
@@ -317,8 +318,13 @@ describe("consulting routes", () => {
     ).toBe("stage");
 
     // fixed billing, then switch to hourly with a rate
-    const deal = (await call("POST", "/deals", { clientId: client.id, title: "Build", stage: "active" })).body
-      .deal;
+    expect(
+      (await call("POST", "/deals", { clientId: client.id, title: "x", stage: "active" })).body.field,
+    ).toBe("stage");
+    const deal = (
+      await call("POST", "/deals", { clientId: client.id, title: "Build", stage: "proposal_sent" })
+    ).body.deal;
+    expect((await call("POST", `/deals/${deal.id}/stage`, { stage: "active" })).status).toBe(200);
     const fixed = await call("POST", "/engagements", {
       dealId: deal.id,
       billing: "fixed",
@@ -344,5 +350,218 @@ describe("consulting routes", () => {
     const badEnd = await call("PATCH", `/engagements/${eng.id}`, { endDate: "2026-11-01" });
     expect(badEnd.body.field).toBe("endDate");
     expect((await call("GET", `/engagements/${eng.id}`)).body).toMatchObject({ time: [], invoices: [] });
+  });
+
+  it("gives clients stable c<NNN>-<slug> ids from a counter that is never reused", async () => {
+    const { call } = await boot();
+    const a = (await call("POST", "/clients", { name: "Ann Example", company: "Acme Bakery" })).body.client;
+    expect(a).toMatchObject({
+      id: "c001-acme-bakery",
+      workspaceRepo: null,
+      siteRepo: null,
+      environment: null,
+    });
+    const b = (await call("POST", "/clients", { name: "Bo Sample", slug: "bo" })).body.client;
+    expect(b.id).toBe("c002-bo");
+    expect((await call("POST", "/clients", { name: "Bad", slug: "Not A Slug" })).body.field).toBe("slug");
+    expect((await call("POST", "/clients", { name: "Bad", slug: "x".repeat(25) })).body.field).toBe("slug");
+    await call("DELETE", `/clients/${b.id}`);
+    const c = (await call("POST", "/clients", { name: "Café Ünïcode & Co!" })).body.client;
+    expect(c.id).toBe("c003-cafe-unicode-co");
+    // renaming never changes the id
+    const renamed = await call("PATCH", `/clients/${a.id}`, { name: "Ann Renamed", company: "Other Ltd" });
+    expect(renamed.body.client).toMatchObject({ id: "c001-acme-bakery", company: "Other Ltd" });
+    expect((await call("PATCH", `/clients/${a.id}`, { slug: "zzz" })).body.client.id).toBe(
+      "c001-acme-bakery",
+    );
+    // links for later: owner/name repos, free-text environment, null clears
+    const linked = await call("PATCH", `/clients/${a.id}`, {
+      workspaceRepo: "example-org/c001-acme-bakery-workspace",
+      siteRepo: "example-org/c001-acme-bakery-site",
+      environment: "c001-acme-bakery",
+    });
+    expect(linked.body.client).toMatchObject({
+      workspaceRepo: "example-org/c001-acme-bakery-workspace",
+      siteRepo: "example-org/c001-acme-bakery-site",
+      environment: "c001-acme-bakery",
+    });
+    expect((await call("PATCH", `/clients/${a.id}`, { siteRepo: "no slash" })).body.field).toBe("siteRepo");
+    expect(
+      (await call("PATCH", `/clients/${a.id}`, { workspaceRepo: null })).body.client.workspaceRepo,
+    ).toBeNull();
+    expect((await call("GET", `/clients/${a.id}`)).status).toBe(200);
+  });
+
+  it("slugify keeps slugs short, ASCII and never empty", () => {
+    expect(slugify("Acme Bakery")).toBe("acme-bakery");
+    expect(slugify("  ---  ")).toBe("client");
+    expect(slugify("北京")).toBe("client");
+    expect(slugify("The Very Long Example Company Name Inc")).toBe("the-very-long-example");
+    expect(slugify("x".repeat(40))).toBe("x".repeat(24));
+  });
+
+  it("enforces stage transitions and lists the allowed next stages", async () => {
+    const { call } = await boot();
+    const client = (await call("POST", "/clients", { name: "Test Co" })).body.client;
+    const deal = (await call("POST", "/deals", { clientId: client.id, title: "T" })).body.deal;
+    expect(deal.nextStages).toEqual(["talking", "proposal_sent", "active", "lost"]);
+    expect((await call("POST", `/deals/${deal.id}/stage`, { stage: "done" })).body).toEqual({
+      ok: false,
+      error: "invalid_transition",
+    });
+    const active = await call("POST", `/deals/${deal.id}/stage`, { stage: "active" });
+    expect(active.body.deal.nextStages).toEqual(["done", "lost"]);
+    expect((await call("POST", `/deals/${deal.id}/stage`, { stage: "talking" })).status).toBe(409);
+    const done = await call("POST", `/deals/${deal.id}/stage`, { stage: "done" });
+    expect(done.body.deal.nextStages).toEqual(["active"]);
+    // no new engagement on a done deal
+    const eng = await call("POST", "/engagements", {
+      dealId: deal.id,
+      billing: "fixed",
+      totalCents: 1000,
+      startDate: "2026-12-01",
+    });
+    expect(eng).toMatchObject({ status: 409, body: { error: "deal_not_active" } });
+    expect(
+      (await call("POST", `/deals/${deal.id}/stage`, { stage: "lost", lostReason: "price" })).status,
+    ).toBe(409);
+    const reopened = await call("POST", `/deals/${deal.id}/stage`, { stage: "active" });
+    expect(reopened.body.deal).toMatchObject({ stage: "active", closedAt: null });
+  });
+
+  it("note kinds are call, email, decision and other (default other)", async () => {
+    const { call } = await boot();
+    const client = (await call("POST", "/clients", { name: "Notes Co" })).body.client;
+    const n = await call("POST", "/notes", { clientId: client.id, body: "hello" });
+    expect(n.body.note.kind).toBe("other");
+    expect(
+      (await call("POST", "/notes", { clientId: client.id, body: "x", kind: "meeting" })).body.field,
+    ).toBe("kind");
+    expect((await call("PATCH", `/notes/${n.body.note.id}`, { kind: "email" })).body.note.kind).toBe("email");
+  });
+
+  it("badge, weekly hours per engagement and money in the summary", async () => {
+    const { call, db } = await boot();
+    const client = (await call("POST", "/clients", { name: "Week Co" })).body.client;
+    const mk = (title: string, nextDate: string | null) =>
+      call("POST", "/deals", { clientId: client.id, title, nextStep: "x", nextDate }).then(
+        (r) => r.body.deal,
+      );
+    const old = await mk("Old", "2026-12-01");
+    await mk("Today", "2026-12-09");
+    await mk("Later", "2026-12-30");
+    expect((await call("GET", "/badge?date=2026-12-09")).body).toEqual({
+      ok: true,
+      date: "2026-12-09",
+      count: 1,
+      overdue: 1,
+      gates: 0,
+    });
+    expect((await call("GET", "/badge?date=2026-12-31")).body.count).toBe(3);
+    expect((await call("GET", "/badge?date=nope")).body).toEqual({ ok: false, error: "invalid_date" });
+
+    await call("POST", `/deals/${old.id}/stage`, { stage: "active" });
+    const eng = (
+      await call("POST", "/engagements", {
+        dealId: old.id,
+        billing: "hourly",
+        rateCents: 6000,
+        startDate: "2026-11-01",
+      })
+    ).body.engagement;
+    for (const [d, m] of [
+      ["2026-11-30", 60],
+      ["2026-12-01", 30],
+      ["2026-12-02", 45],
+      ["2026-12-08", 120],
+    ] as const)
+      await call("POST", "/time", { engagementId: eng.id, date: d, minutes: m });
+    const got = await call("GET", `/engagements/${eng.id}?date=2026-12-03`);
+    expect(got.body.week).toEqual({ from: "2026-11-30", to: "2026-12-06" });
+    expect(got.body.engagement.totals).toMatchObject({ minutes: 255, weekMinutes: 135 });
+    expect(got.body.weeks).toEqual([
+      { from: "2026-12-07", to: "2026-12-13", minutes: 120 },
+      { from: "2026-11-30", to: "2026-12-06", minutes: 135 },
+    ]);
+    const list = await call("GET", "/engagements?date=2026-12-09");
+    expect(list.body.engagements[0].totals.weekMinutes).toBe(120);
+
+    // a bad ?date= on a write is refused before anything is written
+    const before = (db.prepare("SELECT COUNT(*) AS c FROM consulting_time").get() as { c: number }).c;
+    const bad = await call("POST", "/time?date=2026-02-30", {
+      engagementId: eng.id,
+      date: "2026-12-08",
+      minutes: 5,
+    });
+    expect(bad).toMatchObject({ status: 400, body: { error: "invalid_date" } });
+    expect((db.prepare("SELECT COUNT(*) AS c FROM consulting_time").get() as { c: number }).c).toBe(before);
+
+    await call("POST", "/invoices", {
+      engagementId: eng.id,
+      number: "T-1",
+      issuedDate: "2026-12-01",
+      amountCents: 9000,
+    });
+    await call("POST", "/invoices", {
+      engagementId: eng.id,
+      number: "T-2",
+      issuedDate: "2026-12-02",
+      amountCents: 4000,
+      paidDate: "2026-12-05",
+    });
+    const sum = (await call("GET", "/summary?date=2026-12-09")).body.summary;
+    expect(sum).toMatchObject({
+      invoicedCents: 13000,
+      paidCents: 4000,
+      owedCents: 9000,
+      minutesThisMonth: 195,
+    });
+  });
+});
+
+describe("consulting migration 2", () => {
+  it("re-keys v1 clients to c<NNN>-<slug>, re-points children and maps old note kinds", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("PRAGMA foreign_keys = ON");
+    db.exec(APP_MIGRATIONS[0] as string);
+    db.exec("PRAGMA user_version = 1");
+    const at = "2026-12-05T00:00:00.000Z";
+    const later = "2026-12-05T01:00:00.000Z";
+    const ins = db.prepare(
+      "INSERT INTO consulting_clients (id, name, company, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    );
+    ins.run("cl_00000000000000bb", "Second Person", null, later, later);
+    ins.run("cl_00000000000000aa", "First Person", "Made Up Ltd", at, at);
+    db.prepare(
+      `INSERT INTO consulting_deals (id, client_id, title, stage, stage_changed_at, created_at, updated_at)
+       VALUES ('dl_0000000000000001', 'cl_00000000000000aa', 'T', 'lead', ?, ?, ?)`,
+    ).run(at, at, at);
+    db.prepare(
+      `INSERT INTO consulting_notes (id, client_id, deal_id, kind, body, at, created_at, updated_at)
+       VALUES ('nt_0000000000000001', 'cl_00000000000000aa', 'dl_0000000000000001', 'meeting', 'b', ?, ?, ?)`,
+    ).run(at, at, at);
+
+    const { store } = createConsultingRouter({ db, env: () => undefined });
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(2);
+    expect(store.listClients().map((c) => c.id)).toEqual(["c001-made-up-ltd", "c002-second-person"]);
+    expect(store.getDeal("dl_0000000000000001")?.clientId).toBe("c001-made-up-ltd");
+    expect(store.getNote("nt_0000000000000001")).toMatchObject({
+      clientId: "c001-made-up-ltd",
+      kind: "other",
+    });
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    const next = store.createClient({
+      name: "Third",
+      company: null,
+      source: null,
+      email: null,
+      phone: null,
+      contact: null,
+      workspaceRepo: null,
+      siteRepo: null,
+      environment: null,
+      slug: null,
+    });
+    expect(next.id).toBe("c003-third");
   });
 });

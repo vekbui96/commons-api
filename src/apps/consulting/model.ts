@@ -9,10 +9,26 @@ export type Stage = (typeof STAGES)[number];
 export const OPEN_STAGES: readonly Stage[] = ["lead", "talking", "proposal_sent", "active"];
 export const LOST_REASONS = ["price", "timing", "no_reply", "not_a_fit", "other"] as const;
 export type LostReason = (typeof LOST_REASONS)[number];
-export const NOTE_KINDS = ["call", "email", "meeting", "decision", "note"] as const;
+export const NOTE_KINDS = ["call", "email", "decision", "other"] as const;
 export type NoteKind = (typeof NOTE_KINDS)[number];
 export const BILLING = ["hourly", "fixed"] as const;
 export type Billing = (typeof BILLING)[number];
+
+/** Allowed stage moves (contract "Pipeline rules"). Anything else is 409 invalid_transition. */
+export const TRANSITIONS: Readonly<Record<Stage, readonly Stage[]>> = {
+  lead: ["talking", "proposal_sent", "active", "lost"],
+  talking: ["lead", "proposal_sent", "active", "lost"],
+  proposal_sent: ["talking", "active", "lost"],
+  active: ["done", "lost"],
+  done: ["active"],
+  lost: ["lead", "talking"],
+};
+/** Stages a new deal may start in. */
+export const START_STAGES: readonly Stage[] = ["lead", "talking", "proposal_sent"];
+
+export function canMove(from: Stage, to: Stage): boolean {
+  return TRANSITIONS[from].includes(to);
+}
 
 export const MAX_CENTS = 100_000_000_000;
 export const LIMITS = {
@@ -23,25 +39,54 @@ export const LIMITS = {
   note: 2000,
   body: 10000,
   number: 60,
+  slug: 24,
 };
 
 export const PREFIX = {
-  client: "cl_",
   deal: "dl_",
   note: "nt_",
   engagement: "en_",
   time: "te_",
   invoice: "iv_",
 } as const;
-export type Kind = keyof typeof PREFIX;
+export type Kind = keyof typeof PREFIX | "client";
 
-export function newId(kind: Kind): string {
+export function newId(kind: keyof typeof PREFIX): string {
   return PREFIX[kind] + randomBytes(8).toString("hex");
 }
 
+/** A stable client id: c<NNN>-<slug>, e.g. c001-acme-bakery. */
+export const CLIENT_ID = /^c\d{3,}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
 export function validId(kind: Kind, value: unknown): value is string {
-  return typeof value === "string" && new RegExp(`^${PREFIX[kind]}[0-9a-f]{16}$`).test(value);
+  if (typeof value !== "string") return false;
+  if (kind === "client") return value.length <= 48 && CLIENT_ID.test(value);
+  return new RegExp(`^${PREFIX[kind]}[0-9a-f]{16}$`).test(value);
 }
+
+/** Lowercase ASCII slug, at most 24 chars, cut at a "-" where possible; "client" when nothing is left. */
+export function slugify(textValue: string): string {
+  let s = textValue
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (s.length > LIMITS.slug) {
+    const cut = s.slice(0, LIMITS.slug);
+    const dash = cut.lastIndexOf("-");
+    s = (dash >= 8 ? cut.slice(0, dash) : cut).replace(/-+$/g, "");
+  }
+  return s || "client";
+}
+
+export function clientId(seq: number, slug: string): string {
+  return `c${String(seq).padStart(3, "0")}-${slug}`;
+}
+
+/** A GitHub "owner/name". */
+export const REPO = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 
 export function isOpen(stage: Stage): boolean {
   return OPEN_STAGES.includes(stage);
