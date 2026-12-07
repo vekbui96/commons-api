@@ -5,6 +5,7 @@ import {
   asBody,
   BILLING,
   canMove,
+  checkMetadata,
   cents,
   date,
   FieldError,
@@ -15,6 +16,8 @@ import {
   LIMITS,
   localDate,
   LOST_REASONS,
+  mergeMetadata,
+  metadataField,
   minutes,
   NOTE_KINDS,
   oneOf,
@@ -162,6 +165,11 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
     site_repo: patterned(b, "siteRepo", 140, REPO),
     environment: text(b, "environment", LIMITS.short),
   });
+  /** PATCH /clients/:id replaces metadata whole; the JSON string is what is stored. */
+  const metadataColumn = (b: Body) => {
+    const m = metadataField(b);
+    return m === undefined ? undefined : checkMetadata(m);
+  };
   router.get(
     "/clients",
     handle(() => ({ clients: store.listClients() })),
@@ -172,6 +180,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
       const b = body(req);
       const f = clientFields(b, true);
       const slug = patterned(b, "slug", LIMITS.slug, SLUG) ?? null;
+      const metadata = metadataField(b) ?? {};
       const c = store.createClient({
         slug,
         name: f.name as string,
@@ -183,6 +192,7 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
         workspaceRepo: (f.workspace_repo ?? null) as string | null,
         siteRepo: (f.site_repo ?? null) as string | null,
         environment: (f.environment ?? null) as string | null,
+        metadata,
       });
       log(`client created ${c.id}`);
       return { client: c };
@@ -205,7 +215,19 @@ export function createConsultingRouter(deps: ConsultingDeps): { router: Router; 
       const c = client(param(req, "id"));
       const b = body(req);
       if (has(b, "name")) text(b, "name", LIMITS.name, { required: true });
-      store.updateClient(c.id, clientFields(b, false));
+      const metadata = metadataColumn(b);
+      store.updateClient(c.id, { ...clientFields(b, false), metadata });
+      if (metadata !== undefined) log(`client metadata replaced ${c.id}`);
+      return { client: store.getClient(c.id) };
+    }),
+  );
+  router.patch(
+    "/clients/:id/metadata",
+    handle((req) => {
+      const c = client(param(req, "id"));
+      const merged = mergeMetadata(c.metadata, body(req));
+      store.updateClient(c.id, { metadata: checkMetadata(merged) });
+      log(`client metadata merged ${c.id}`);
       return { client: store.getClient(c.id) };
     }),
   );

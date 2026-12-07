@@ -263,3 +263,78 @@ export function monthOf(day: string): { from: string; to: string } {
   const to = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0));
   return { from: dayOf(from), to: dayOf(to) };
 }
+
+// ---------- client metadata (contract "Client metadata") ----------
+
+export type Metadata = Record<string, unknown>;
+export const METADATA_LIMITS = { bytes: 16384, topKeys: 100, keyLength: 100, depth: 8 };
+
+function isPlainObject(v: unknown): v is Metadata {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Copies a plain object with own data properties only (a "__proto__" key stays an ordinary key). */
+function copyObject(v: Metadata): Metadata {
+  return Object.fromEntries(Object.entries(v));
+}
+
+/** Throws the contract's error when `m` breaks a cap; returns its compact JSON otherwise. */
+export function checkMetadata(m: Metadata): string {
+  const keys = Object.keys(m);
+  if (keys.length > METADATA_LIMITS.topKeys) throw new FieldError("metadata", "metadata_too_many_keys");
+  const walk = (v: unknown, depth: number): void => {
+    if (typeof v !== "object" || v === null) return;
+    if (depth > METADATA_LIMITS.depth) throw new FieldError("metadata", "metadata_too_deep");
+    if (Array.isArray(v)) {
+      for (const x of v) walk(x, depth + 1);
+      return;
+    }
+    for (const [k, x] of Object.entries(v)) {
+      if (k.length < 1 || k.length > METADATA_LIMITS.keyLength)
+        throw new FieldError("metadata", "metadata_key_invalid");
+      walk(x, depth + 1);
+    }
+  };
+  walk(m, 1);
+  const json = JSON.stringify(m);
+  if (Buffer.byteLength(json, "utf8") > METADATA_LIMITS.bytes)
+    throw new FieldError("metadata", "metadata_too_large", 413);
+  return json;
+}
+
+/** Whole-object metadata (create, PATCH replace). Absent: undefined; null: {}; else a checked object. */
+export function metadataField(body: Body): Metadata | undefined {
+  if (!has(body, "metadata")) return undefined;
+  const v = body.metadata;
+  if (v === null) return {};
+  if (!isPlainObject(v)) throw new FieldError("metadata");
+  const m = copyObject(v);
+  checkMetadata(m);
+  return m;
+}
+
+/** Top-level merge: a null value deletes the key, any other value replaces it whole. Checks the result. */
+export function mergeMetadata(current: Metadata, body: Body): Metadata {
+  const patch = body.metadata;
+  if (!isPlainObject(patch)) throw new FieldError("metadata");
+  const out = new Map(Object.entries(current));
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) out.delete(k);
+    else out.set(k, v);
+  }
+  const m = Object.fromEntries(out);
+  checkMetadata(m);
+  return m;
+}
+
+/** Parses a stored metadata column; anything but a JSON object is a corrupt row and throws (500). */
+export function parseMetadata(json: string, id: string): Metadata {
+  let v: unknown;
+  try {
+    v = JSON.parse(json);
+  } catch {
+    throw new Error(`consulting client ${id}: stored metadata is not valid JSON`);
+  }
+  if (!isPlainObject(v)) throw new Error(`consulting client ${id}: stored metadata is not a JSON object`);
+  return v;
+}

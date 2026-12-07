@@ -542,7 +542,7 @@ describe("consulting migration 2", () => {
     ).run(at, at, at);
 
     const { store } = createConsultingRouter({ db, env: () => undefined });
-    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(2);
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
     expect(store.listClients().map((c) => c.id)).toEqual(["c001-made-up-ltd", "c002-second-person"]);
     expect(store.getDeal("dl_0000000000000001")?.clientId).toBe("c001-made-up-ltd");
     expect(store.getNote("nt_0000000000000001")).toMatchObject({
@@ -563,5 +563,162 @@ describe("consulting migration 2", () => {
       slug: null,
     });
     expect(next.id).toBe("c003-third");
+  });
+});
+
+describe("consulting client metadata", () => {
+  // Made-up keys only.
+  it("defaults to {} and is returned on every client read", async () => {
+    const { call } = await boot();
+    const c = await call("POST", "/clients", { name: "Plain Person" });
+    expect(c.status).toBe(201);
+    expect(c.body.client.metadata).toEqual({});
+    const withMeta = await call("POST", "/clients", {
+      name: "Meta Person",
+      metadata: { tier: "small", tags: ["a", "b"], nested: { flag: true, n: 2, gone: null } },
+    });
+    expect(withMeta.status).toBe(201);
+    const id = withMeta.body.client.id as string;
+    const one = await call("GET", `/clients/${id}`);
+    expect(one.body.client.metadata).toEqual({
+      tier: "small",
+      tags: ["a", "b"],
+      nested: { flag: true, n: 2, gone: null },
+    });
+    const list = await call("GET", "/clients");
+    expect(list.body.clients.map((x: { metadata: unknown }) => x.metadata)).toEqual([
+      { tier: "small", tags: ["a", "b"], nested: { flag: true, n: 2, gone: null } },
+      {},
+    ]);
+    const nullMeta = await call("POST", "/clients", { name: "Null Person", metadata: null });
+    expect(nullMeta.body.client.metadata).toEqual({});
+  });
+
+  it("PATCH /clients/:id replaces the whole object; without metadata it is untouched", async () => {
+    const { call, logs } = await boot();
+    const id = (await call("POST", "/clients", { name: "R", metadata: { a: 1, b: 2 } })).body.client.id;
+    const renamed = await call("PATCH", `/clients/${id}`, { name: "R2" });
+    expect(renamed.body.client.metadata).toEqual({ a: 1, b: 2 });
+    const replaced = await call("PATCH", `/clients/${id}`, { metadata: { c: 3 } });
+    expect(replaced.status).toBe(200);
+    expect(replaced.body.client.metadata).toEqual({ c: 3 });
+    const cleared = await call("PATCH", `/clients/${id}`, { metadata: null });
+    expect(cleared.body.client.metadata).toEqual({});
+    expect(logs).toContain(`client metadata replaced ${id}`);
+    expect(logs.join("\n")).not.toContain('"c"');
+  });
+
+  it("PATCH /clients/:id/metadata merges top-level keys; null deletes", async () => {
+    const { call } = await boot();
+    const created = await call("POST", "/clients", {
+      name: "M",
+      metadata: { keep: "x", drop: 1, deep: { a: 1, b: 2 } },
+    });
+    const id = created.body.client.id as string;
+    const merged = await call("PATCH", `/clients/${id}/metadata`, {
+      metadata: { drop: null, missing: null, deep: { c: 3 }, added: [1, null] },
+    });
+    expect(merged.status).toBe(200);
+    expect(merged.body.client.metadata).toEqual({ keep: "x", deep: { c: 3 }, added: [1, null] });
+    expect(merged.body.client.name).toBe("M");
+    const noop = await call("PATCH", `/clients/${id}/metadata`, { metadata: {} });
+    expect(noop.body.client.metadata).toEqual({ keep: "x", deep: { c: 3 }, added: [1, null] });
+    expect(noop.body.client.updatedAt >= created.body.client.updatedAt).toBe(true);
+    const proto = await call("PATCH", `/clients/${id}/metadata`, {
+      metadata: JSON.parse('{"__proto__":{"x":1}}'),
+    });
+    expect(proto.status).toBe(200);
+    expect(proto.body.client.metadata.__proto__).toEqual({ x: 1 });
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
+
+    expect((await call("PATCH", "/clients/c999-nobody/metadata", { metadata: {} })).status).toBe(404);
+    for (const bad of [{}, { metadata: null }, { metadata: [] }, { metadata: "x" }, { metadata: 5 }]) {
+      const r = await call("PATCH", `/clients/${id}/metadata`, bad);
+      expect(r.status).toBe(400);
+      expect(r.body).toEqual({ ok: false, error: "invalid_field", field: "metadata" });
+    }
+  });
+
+  it("rejects non-objects and over-cap metadata with clear codes, storing nothing", async () => {
+    const { call } = await boot();
+    for (const bad of [[], "x", 3, true]) {
+      const r = await call("POST", "/clients", { name: "Bad", metadata: bad });
+      expect(r.status).toBe(400);
+      expect(r.body).toEqual({ ok: false, error: "invalid_field", field: "metadata" });
+    }
+    const err = async (metadata: unknown) => {
+      const r = await call("POST", "/clients", { name: "Cap", metadata });
+      return [r.status, r.body.error, r.body.field];
+    };
+    const many = Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`k${i}`, i]));
+    expect(await err(many)).toEqual([400, "metadata_too_many_keys", "metadata"]);
+    let deep: unknown = 1;
+    for (let i = 0; i < 9; i++) deep = { d: deep };
+    expect(await err(deep)).toEqual([400, "metadata_too_deep", "metadata"]);
+    expect(await err({ "": 1 })).toEqual([400, "metadata_key_invalid", "metadata"]);
+    expect(await err({ ok: { ["x".repeat(101)]: 1 } })).toEqual([400, "metadata_key_invalid", "metadata"]);
+    expect(await err({ big: "x".repeat(16384) })).toEqual([413, "metadata_too_large", "metadata"]);
+    expect((await call("GET", "/clients")).body.clients).toEqual([]);
+
+    // Exactly at the caps is fine.
+    let ok: unknown = 1;
+    for (let i = 0; i < 7; i++) ok = [ok];
+    const atCaps: Record<string, unknown> = Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [`k${i}`, i]),
+    );
+    atCaps.k0 = ok;
+    atCaps["y".repeat(100)] = atCaps.k1;
+    delete atCaps.k1;
+    expect((await call("POST", "/clients", { name: "Edge", metadata: atCaps })).status).toBe(201);
+
+    // A merge is checked on the merged result; the stored object stays as it was.
+    const id = (await call("POST", "/clients", { name: "Grow", metadata: { a: "x".repeat(10000) } })).body
+      .client.id as string;
+    const over = await call("PATCH", `/clients/${id}/metadata`, { metadata: { b: "y".repeat(7000) } });
+    expect(over.status).toBe(413);
+    expect(over.body.error).toBe("metadata_too_large");
+    const swap = await call("PATCH", `/clients/${id}/metadata`, {
+      metadata: { a: null, b: "y".repeat(7000) },
+    });
+    expect(swap.status).toBe(200);
+    expect(Object.keys(swap.body.client.metadata)).toEqual(["b"]);
+    const replaceOver = await call("PATCH", `/clients/${id}`, { name: "New", metadata: many });
+    expect(replaceOver.status).toBe(400);
+    expect((await call("GET", `/clients/${id}`)).body.client.name).toBe("Grow");
+  });
+});
+
+describe("consulting migration 3", () => {
+  it("adds metadata to schema-2 clients as {}", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("PRAGMA foreign_keys = ON");
+    db.exec(APP_MIGRATIONS[0] as string);
+    db.exec("PRAGMA user_version = 1");
+    const m2 = APP_MIGRATIONS[1];
+    if (typeof m2 !== "function") throw new Error("migration 2 should be a function");
+    db.exec("BEGIN");
+    m2(db);
+    db.exec("PRAGMA user_version = 2");
+    db.exec("COMMIT");
+    const at = "2026-12-06T00:00:00.000Z";
+    db.prepare(
+      "INSERT INTO consulting_clients (id, name, created_at, updated_at) VALUES ('c001-old-one', 'Old One', ?, ?)",
+    ).run(at, at);
+    db.prepare("UPDATE consulting_counters SET value = 1 WHERE name = 'client'").run();
+
+    const { store } = createConsultingRouter({ db, env: () => undefined });
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
+    expect(store.getClient("c001-old-one")?.metadata).toEqual({});
+    expect(db.prepare("SELECT metadata FROM consulting_clients").all()).toEqual([{ metadata: "{}" }]);
+  });
+
+  it("a corrupt stored value fails loudly instead of reading as {}", () => {
+    const db = new DatabaseSync(":memory:");
+    const { store } = createConsultingRouter({ db, env: () => undefined });
+    const at = "2026-12-06T00:00:00.000Z";
+    db.prepare(
+      "INSERT INTO consulting_clients (id, name, metadata, created_at, updated_at) VALUES ('c001-x', 'X', '[1]', ?, ?)",
+    ).run(at, at);
+    expect(() => store.getClient("c001-x")).toThrow(/not a JSON object/);
   });
 });

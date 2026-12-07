@@ -4,16 +4,19 @@
  */
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
+  checkMetadata,
   clientId as makeClientId,
   isOpen,
   monthOf,
   newId,
+  parseMetadata,
   slugify,
   STAGES,
   TRANSITIONS,
   weekOf,
   type Billing,
   type LostReason,
+  type Metadata,
   type NoteKind,
   type Stage,
 } from "./model";
@@ -129,6 +132,9 @@ export const APP_MIGRATIONS: readonly Migration[] = [
     }
     db.prepare("INSERT INTO consulting_counters (name, value) VALUES ('client', ?)").run(seq);
   },
+
+  // 3 (2026-12-06): free-form client metadata, a JSON object stored as TEXT; existing clients get {}.
+  `ALTER TABLE consulting_clients ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';`,
 ];
 
 export function migrateApp(db: DatabaseSync): number {
@@ -162,6 +168,7 @@ export interface Client {
   workspaceRepo: string | null;
   siteRepo: string | null;
   environment: string | null;
+  metadata: Metadata;
   openDeals: number;
   createdAt: string;
   updatedAt: string;
@@ -272,6 +279,7 @@ function toClient(r: Row): Client {
     workspaceRepo: sn(r.workspace_repo),
     siteRepo: sn(r.site_repo),
     environment: sn(r.environment),
+    metadata: parseMetadata(s(r.metadata ?? "{}"), s(r.id)),
     openDeals: n(r.open_deals),
     createdAt: s(r.created_at),
     updatedAt: s(r.updated_at),
@@ -364,8 +372,9 @@ export interface WeekTotal {
   minutes: number;
 }
 
-export type NewClient = Omit<Client, "id" | "openDeals" | "createdAt" | "updatedAt"> & {
+export type NewClient = Omit<Client, "id" | "metadata" | "openDeals" | "createdAt" | "updatedAt"> & {
   slug: string | null;
+  metadata?: Metadata;
 };
 
 export function createStore(db: DatabaseSync, today: () => string) {
@@ -447,7 +456,8 @@ export function createStore(db: DatabaseSync, today: () => string) {
         id = makeClientId(seq, c.slug ?? slugify(c.company ?? c.name));
         db.prepare(
           `INSERT INTO consulting_clients (id, name, company, source, email, phone, contact, workspace_repo,
-             site_repo, environment, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             site_repo, environment, metadata, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           id,
           c.name,
@@ -459,6 +469,7 @@ export function createStore(db: DatabaseSync, today: () => string) {
           c.workspaceRepo,
           c.siteRepo,
           c.environment,
+          checkMetadata(c.metadata ?? {}),
           at,
           at,
         );
