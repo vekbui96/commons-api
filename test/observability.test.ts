@@ -52,6 +52,8 @@ describe("standard health", () => {
       "apps",
       "appDbs",
       "warnings",
+      "appHealth",
+      "appAlerts",
       "checks",
     ]);
     expect(body).toMatchObject({

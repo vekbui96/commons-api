@@ -41,6 +41,23 @@ export interface AppContext {
    * operator key, only on the routes the app declared in `defineAppRouter(factory, { operatorRoutes })`).
    */
   caller(req: IncomingMessage): Caller;
+  /**
+   * Registers this app's health signal (the last call wins). Core reports it in `/api/health` as
+   * `appHealth.<id>`, counts `alert: true` in `appAlerts`, and adds a non-critical check `app-<id>`.
+   * The function must be cheap and synchronous; if it throws, health shows the app as down.
+   */
+  reportHealth(fn: () => AppHealth): void;
+}
+
+/** An app's health signal (contract: "GET /api/health", appHealth). */
+export interface AppHealth {
+  status: "ok" | "starting" | "degraded" | "down" | "misconfigured" | "disabled";
+  /** Ops should raise an alert (not just a heads-up). */
+  alert: boolean;
+  /** A short reason: no request text, no personal data. */
+  detail?: string;
+  /** When the current status began (ISO time), or null. */
+  since?: string | null;
 }
 
 const ENV_NAME = /^COMMONS_[A-Z0-9_]+$/;

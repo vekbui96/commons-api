@@ -5,7 +5,7 @@
  * arrives in `ctx` (see AppContext).
  */
 export { defineAppRouter } from "./apps";
-export type { AppContext, AppRouterFactory, AppRouterOptions } from "./apps";
+export type { AppContext, AppHealth, AppRouterFactory, AppRouterOptions } from "./apps";
 export type { Caller, OperatorRoute } from "./operator";
 export type { AppKv } from "./kv";
 // Shared feature: write one file to a GitHub repo (profiles and nfc-controls publish this way).
