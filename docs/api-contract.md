@@ -175,7 +175,7 @@ Commons fields, which stay:
   `status` is `ok`, `starting`, `degraded`, `down`, `misconfigured` or `disabled` (the app is not configured
   yet; that is not a failure). `alert` is `true` when Ops should raise an alert (for `home`: Home Assistant
   down or misconfigured for **5 minutes** or more). `since` is when the current status began (ISO time, or
-  `null`). Each reporting app also adds a **non-critical** check `checks.app:<id>`, `ok: false` while its
+  `null`). Each reporting app also adds a **non-critical** check `checks.app-<id>`, `ok: false` while its
   `alert` is `true` or its status is `degraded`, so the ops hub shows it as a heads-up; it never changes
   `ok` or the status code.
 
