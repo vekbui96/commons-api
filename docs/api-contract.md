@@ -132,6 +132,8 @@ Commons fields, which stay:
   "apps": ["<id>", "..."],
   "appDbs": [{ "app": "consulting", "file": "consulting.db", "offsite": false }],
   "warnings": ["consulting.db has no offsite copy (local nightly backups only)"],
+  "appHealth": {},
+  "appAlerts": 0,
   "checks": {
     "db": { "ok": true },
     "identity": { "ok": true }
@@ -156,6 +158,29 @@ Commons fields, which stay:
 - `warnings`: short lines for things Ve should know that are not failures, e.g.
   `"consulting.db has no offsite copy (local nightly backups only)"`. Always present (`[]` when none);
   they never change `ok` or the status. The ops hub may show them.
+- `appHealth`: the health signal of each app that reports one (today `home`), keyed by app id. Always present
+  (`{}` when none):
+
+  ```json
+  {
+    "home": {
+      "status": "down",
+      "alert": true,
+      "detail": "Home Assistant unreachable for 7 min",
+      "since": "2026-12-10T18:02:11.000Z"
+    }
+  }
+  ```
+
+  `status` is `ok`, `starting`, `degraded`, `down`, `misconfigured` or `disabled` (the app is not configured
+  yet; that is not a failure). `alert` is `true` when Ops should raise an alert (for `home`: Home Assistant
+  down or misconfigured for **5 minutes** or more). `since` is when the current status began (ISO time, or
+  `null`). Each reporting app also adds a **non-critical** check `checks.app:<id>`, `ok: false` while its
+  `alert` is `true` or its status is `degraded`, so the ops hub shows it as a heads-up; it never changes
+  `ok` or the status code.
+
+- `appAlerts`: the number of apps whose `alert` is `true` (`0` when none). A scalar so the ops hub can alert
+  with `expect: appAlerts=0`.
 
 ### Request IDs (every `/api` path)
 
@@ -1404,6 +1429,186 @@ which). Files over **512 KB** answer `413 file_too_large`. No checkout or no `.g
 - Missing or untracked file: `503 map_not_ready`. Bad YAML or a failed check: `502 map_invalid` with a
   short `detail` (e.g. `"edge 3: unknown node 'x'"`), never a file system path.
 - Optional fields missing in the YAML come back as `null` (`groups`, `edges`, `flows` as `[]`).
+
+### `home`: home controls through Home Assistant (owner only, private site only)
+
+The state of the home's devices and a few allowlisted controls, through a local Home Assistant (HA) hub.
+Plan: `D:\projects\plans\2026-12-10-home-controls\README.md`. **Private build only; never in public
+Commons.** The browser never talks to HA and never sees its token: commons-api holds the token and calls HA
+over the LAN (REST for actions and snapshots, WebSocket for live state).
+
+Same rules as `plans`: `Cache-Control: no-store`; a present `Origin` must be the private origin
+(`403 origin_not_allowed` otherwise; env `COMMONS_HOME_PRIVATE_ORIGIN`, plus loopback outside production);
+success `{ "ok": true, ... }`, errors `{ "ok": false, "error", ... }`. Writes need the CSRF token (core).
+
+| Method + path               | Body / query                               | Success                                                                                              |
+| --------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `GET /health`               |                                            | `200 { status, configured, alert, detail, since, hub, cache, allowlist }` (also when not configured) |
+| `GET /devices`              |                                            | `200 { hub, rooms: [room], devices: [device], temperatureUnit, updatedAt }`                          |
+| `POST /devices/:id/actions` | `{ "action": "<name>", "params"?: { … } }` | `200 { hub, device, result: "accepted" }`                                                            |
+| `GET /cameras/:id/snapshot` | `refresh=1` (optional)                     | `200` the image bytes (`image/jpeg`, `image/png` or `image/webp`)                                    |
+| `GET /events`               |                                            | `200 text/event-stream` (below)                                                                      |
+| `GET /audit`                | `limit=` (1-200, default 50)               | `200 { entries: [auditEntry] }`, newest first                                                        |
+
+`:id` is an HA entity id (`light.living_room_lamp`), `[a-z0-9_]+\.[a-z0-9_]+`.
+
+**Hub status.** Every answer that carries device state carries `hub`, so the UI can mark every tile when
+HA is away:
+
+```jsonc
+{
+  "configured": true,
+  "reachable": false, // live link to HA (WebSocket authenticated and answering pings)
+  "lastSeen": "2026-12-10T18:02:11.000Z", // the last time HA answered; null if never since the API started
+  "error": "hub_unreachable", // null when reachable; else hub_unreachable | hub_auth_failed | hub_misconfigured
+}
+```
+
+While `reachable` is `false`, `GET /devices` still answers `200` with the **last-known** state (kept in the
+app's own `home.db`, so it survives a restart), and every device has `"stale": true`. With no last-known
+state at all, `devices` is `[]`.
+
+**Devices.**
+
+```jsonc
+// room: an HA area that holds at least one listed device
+{ "id": "living_room", "name": "Living room" }
+
+// device
+{
+  "id": "light.living_room_lamp",
+  "name": "Living room lamp",          // HA friendly name (or the entity id)
+  "domain": "light",                   // light | switch | climate | media_player | camera | sensor | binary_sensor
+  "roomId": "living_room",             // null = no area in HA
+  "state": "on",                       // HA's raw state: on, off, heat, playing, paused, idle, unavailable, …
+  "available": true,                   // false when HA says unavailable or unknown
+  "attributes": { "brightness": 80 },  // per domain, below; only these keys, never HA's full attribute set
+  "actions": ["turn_on", "turn_off", "set_brightness"], // what POST …/actions accepts for it now
+  "lastUpdated": "2026-12-10T18:01:02.000Z",            // HA's last_updated
+  "stale": false
+}
+```
+
+| `domain`        | `attributes` (all optional; `null` when HA does not report them)                                 |
+| --------------- | ------------------------------------------------------------------------------------------------ |
+| `light`         | `brightness` (0-100 %), `supportsBrightness` (boolean)                                           |
+| `switch`        | none                                                                                             |
+| `climate`       | `currentTemperature`, `targetTemperature`, `hvacMode`, `hvacModes` (array), `minTemp`, `maxTemp` |
+| `media_player`  | `volume` (0-100 %), `muted`, `mediaTitle`                                                        |
+| `camera`        | none (`GET /cameras/:id/snapshot` for a still)                                                   |
+| `sensor`        | `unit`, `deviceClass` (the value is `state`)                                                     |
+| `binary_sensor` | `deviceClass`                                                                                    |
+
+`temperatureUnit` is HA's unit (`"°C"` or `"°F"`, `null` until known). Devices are sorted by room, then name.
+
+**Actions: an allowlist, nothing else.** These are the only actions that exist:
+
+| `domain`       | `action`          | `params`                                                                           | HA service called                |
+| -------------- | ----------------- | ---------------------------------------------------------------------------------- | -------------------------------- |
+| `light`        | `turn_on`         |                                                                                    | `light.turn_on`                  |
+| `light`        | `turn_off`        |                                                                                    | `light.turn_off`                 |
+| `light`        | `set_brightness`  | `{ "brightness": 1-100 }` (integer %)                                              | `light.turn_on` `brightness_pct` |
+| `switch`       | `turn_on`         |                                                                                    | `switch.turn_on`                 |
+| `switch`       | `turn_off`        |                                                                                    | `switch.turn_off`                |
+| `climate`      | `set_temperature` | `{ "temperature": <number> }`, within the device's `minTemp`-`maxTemp` (HA's unit) | `climate.set_temperature`        |
+| `climate`      | `set_hvac_mode`   | `{ "mode": "<one of the device's hvacModes>" }`                                    | `climate.set_hvac_mode`          |
+| `media_player` | `set_volume`      | `{ "volume": 0-100 }` (integer %)                                                  | `media_player.volume_set`        |
+| `media_player` | `pause`           |                                                                                    | `media_player.media_pause`       |
+| `media_player` | `play`            |                                                                                    | `media_player.media_play`        |
+
+- Other keys in `params` are refused (`400 invalid_params`).
+- Locks, alarms, covers (doors, garage, blinds), scripts, scenes, automations, buttons and any other HA
+  service are **always refused** (`403 action_not_allowed`) and written to the audit log and the app's log,
+  whatever the configuration says.
+- The server's configuration can only narrow this list: `COMMONS_HOME_ENTITIES` picks the listed entities
+  (comma-separated `domain.*` or exact ids; default
+  `light.*,switch.*,climate.*,media_player.*,camera.*`; `sensor.*` and `binary_sensor.*` may be added,
+  read-only) and `COMMONS_HOME_ACTIONS` may narrow the actions (`domain.action`, comma-separated; default
+  all of the table). An entry naming anything else is refused at start, logged, listed in
+  `GET /health` `allowlist.refused`, and makes the app's health `degraded`.
+- A device's `actions` lists what is allowed for it now (an on/off-only light has no `set_brightness`; a
+  media player that does not support pause has no `pause`).
+- `200` means HA accepted the call; `device` is the state HA sent back (or the last known state). The final
+  state also arrives on `GET /events`.
+
+**Rate limit.** At most **30 actions** and **60 snapshot requests** per minute (whole app, all callers);
+over it: `429 rate_limited` with `Retry-After` (seconds). Refused requests count too.
+
+**Camera snapshots.** Proxied from HA (`camera_proxy`), never stored on disk; each still is kept in memory
+for **60 seconds** and served from there. `refresh=1` fetches a new one when the kept one is older than 10
+seconds. Headers: `Content-Type` from HA (only `image/jpeg`, `image/png`, `image/webp`; anything else
+`502 ha_rejected`), `Cache-Control: no-store`, `X-Snapshot-Taken-At` (ISO time). At most 5 MB. While HA is
+unreachable a still under 60 seconds old is still served; otherwise `503 hub_unreachable`.
+
+**Live state: `GET /events`** (Server-Sent Events, `text/event-stream`). Fed from HA's WebSocket. Events:
+
+| `event:`   | `data:` (JSON)                                       | When                            |
+| ---------- | ---------------------------------------------------- | ------------------------------- |
+| `snapshot` | the same body as `GET /devices` (without `ok`)       | first, on connect               |
+| `device`   | `{ "device": device }`                               | a listed device changed         |
+| `removed`  | `{ "id": "<entity id>" }`                            | a listed device went away in HA |
+| `hub`      | `{ "hub": hub }` (every device is now stale / fresh) | reachability changed            |
+
+A comment line (`: ping`) comes every 25 seconds. On `hub` with `reachable: false` the UI marks every tile
+stale; when it comes back a new `snapshot` follows. The browser's `EventSource` reconnects by itself. At
+most **5** streams at once: `503 too_many_streams`. Not configured: `503 hub_not_configured` (no stream).
+
+**Audit log.** Every `POST …/actions`, allowed or refused, is one entry in the app's own `home.db` (local
+only, never offsite):
+
+```jsonc
+{
+  "id": 42,
+  "at": "2026-12-10T18:01:02.000Z",
+  "who": "owner", // the caller (today always the owner)
+  "deviceId": "light.living_room_lamp",
+  "action": "set_brightness",
+  "params": { "brightness": 80 }, // the validated params (numbers and short strings only), or null
+  "result": "ok", // ok, or the error code returned
+  "haStatus": 200, // HA's HTTP status, null when HA was not called
+  "requestId": "…",
+}
+```
+
+**Health: `GET /health`** (also when not configured; this app's detail, the same signal as
+`/api/health` `appHealth.home`):
+
+```jsonc
+{
+  "ok": true,
+  "status": "down",                 // ok | starting | degraded | down | misconfigured | disabled
+  "configured": true,
+  "alert": true,                    // down or misconfigured for 5 minutes or more
+  "detail": "Home Assistant unreachable for 7 min",
+  "since": "2026-12-10T18:02:11.000Z",
+  "hub": { … },                     // as above
+  "cache": { "devices": 12, "updatedAt": "2026-12-10T18:02:10.000Z" },
+  "allowlist": {
+    "entities": ["light.*", "switch.*", "climate.*", "media_player.*", "camera.*"],
+    "actions": ["light.turn_on", "…"],
+    "refused": []                    // config entries refused at start
+  }
+}
+```
+
+`disabled` means `COMMONS_HOME_ASSISTANT_URL` or `COMMONS_HOME_ASSISTANT_TOKEN` is unset: every other route
+answers `503 hub_not_configured`. `starting` is the first connection after a start (counted toward the
+5 minutes).
+
+**Errors** (all `{ "ok": false, "error": "<code>", … }`, all visible in the UI; none is retried silently):
+
+| Status | `error`              | When                                                                                                              |
+| ------ | -------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `400`  | `invalid_params`     | bad body, unknown action name, a param missing, out of range or extra (`detail` says which)                       |
+| `403`  | `action_not_allowed` | the action or domain is not on the allowlist (locks, alarms, covers, scripts, …), or not supported by this device |
+| `403`  | `origin_not_allowed` | a present `Origin` that is not the private origin                                                                 |
+| `404`  | `device_unknown`     | not a listed entity, or HA does not know it                                                                       |
+| `429`  | `rate_limited`       | over the rate limit (`Retry-After`)                                                                               |
+| `502`  | `ha_rejected`        | HA answered the call with an error (`haStatus` has its HTTP status), or a bad snapshot                            |
+| `503`  | `hub_not_configured` | the app is not configured yet                                                                                     |
+| `503`  | `hub_unreachable`    | HA did not answer (down, timeout after 10 s, network)                                                             |
+| `503`  | `hub_auth_failed`    | HA refused the token (401/403)                                                                                    |
+| `503`  | `too_many_streams`   | `GET /events` over its limit                                                                                      |
 
 ## Key-value storage
 
