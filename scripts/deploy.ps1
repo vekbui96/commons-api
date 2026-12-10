@@ -26,6 +26,8 @@
   npm run deploy -- -Serve             # also (re)apply the 8445 serve handlers
   npm run deploy -- -Rollback          # put dist.prev back and restart
   npm run deploy -- -SetSecret COMMONS_NFC_BACKUP_TOKEN  # prompt for an allowlisted secret, keep it on the service, restart
+  npm run deploy -- -SetSecret COMMONS_HOME_ASSISTANT_URL    # home app: HA base URL (not secret; set the same way)
+  npm run deploy -- -SetSecret COMMONS_HOME_ASSISTANT_TOKEN  # home app: the HA commons user's long-lived token
   npm run deploy -- -SetProfilesToken  # the same as -SetSecret COMMONS_PROFILES_TOKEN
   npm run deploy -- -SecureKey         # only make the Parameters key private (backup ACL first), restart, health check
   npm run deploy -- -RestoreKeyAcl D:\backups\commons-api\commons-api-params-acl-<time>.sddl   # undo that, restart
@@ -47,7 +49,7 @@
 param(
   [switch]$Rollback,
   [switch]$SetProfilesToken,
-  [ValidateSet('COMMONS_PROFILES_TOKEN', 'COMMONS_NFC_BACKUP_TOKEN')]
+  [ValidateSet('COMMONS_PROFILES_TOKEN', 'COMMONS_NFC_BACKUP_TOKEN', 'COMMONS_HOME_ASSISTANT_URL', 'COMMONS_HOME_ASSISTANT_TOKEN')]
   [string]$SetSecret,
   [switch]$Serve,
   [switch]$SecureKey,
