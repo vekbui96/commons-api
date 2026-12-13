@@ -1,0 +1,106 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "revise"]
+    },
+    "scores": {
+      "type": "object",
+      "properties": {
+        "hook": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "tension": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "clarity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "originality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "narration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "pacing": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "stageability": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "canon": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      },
+      "required": [
+        "hook",
+        "tension",
+        "clarity",
+        "originality",
+        "narration",
+        "pacing",
+        "stageability",
+        "canon"
+      ],
+      "additionalProperties": false
+    },
+    "strengths": {
+      "maxItems": 8,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 400
+      }
+    },
+    "problems": {
+      "maxItems": 15,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["must", "should"]
+          },
+          "where": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "issue": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "fix": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "required": ["severity", "where", "issue", "fix"],
+        "additionalProperties": false
+      }
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 1200
+    }
+  },
+  "required": ["verdict", "scores", "strengths", "problems", "summary"],
+  "additionalProperties": false
+}

@@ -1,0 +1,419 @@
+{
+  "type": "object",
+  "properties": {
+    "spec": {
+      "type": "string",
+      "const": "storyspec/0.1"
+    },
+    "episode": {
+      "type": "string",
+      "pattern": "^ep:[a-z0-9-]+\\/[a-z0-9-]+$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "target_runtime": {
+      "type": "string",
+      "pattern": "^([0-9]+(\\.[0-9]+)?)(s|m)$"
+    },
+    "aspect_profiles": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["landscape_16x9", "vertical_9x16"]
+      }
+    },
+    "state_in": {
+      "type": "string",
+      "pattern": "^(state):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+    },
+    "sequences": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "purpose": {
+            "type": "string",
+            "enum": ["hook", "setup", "rising", "climax", "release", "cliffhanger"]
+          },
+          "scenes": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9-]*$"
+                },
+                "location": {
+                  "type": "string",
+                  "pattern": "^(loc):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                },
+                "time": {
+                  "type": "string",
+                  "enum": ["dawn", "day", "golden", "dusk", "night"]
+                },
+                "weather": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["none", "snow", "rain", "fog", "dust", "ash", "blizzard", "heat-haze"]
+                    },
+                    "intensity": {
+                      "default": 0.5,
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "wind": {
+                      "default": 0,
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  },
+                  "required": ["type"],
+                  "additionalProperties": false
+                },
+                "lighting": {
+                  "type": "object",
+                  "properties": {
+                    "preset": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "day",
+                            "overcast",
+                            "golden",
+                            "cold-dusk",
+                            "night",
+                            "firelight",
+                            "emergency-red",
+                            "flashlight-only"
+                          ]
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9-]*$"
+                        }
+                      ]
+                    },
+                    "practicals": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z-]+:[a-z0-9-]+$"
+                      }
+                    }
+                  },
+                  "required": ["preset"],
+                  "additionalProperties": false
+                },
+                "present": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(char):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                  }
+                },
+                "music": {
+                  "type": "object",
+                  "properties": {
+                    "cue": {
+                      "type": "string",
+                      "pattern": "^(mus):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                    },
+                    "action": {
+                      "type": "string",
+                      "enum": ["start", "stop", "swell", "duck"]
+                    },
+                    "fade_in": {
+                      "type": "string",
+                      "pattern": "^([0-9]+(\\.[0-9]+)?)(s|m)$"
+                    },
+                    "fade_out": {
+                      "type": "string",
+                      "pattern": "^([0-9]+(\\.[0-9]+)?)(s|m)$"
+                    }
+                  },
+                  "required": ["cue", "action"],
+                  "additionalProperties": false
+                },
+                "ambience": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(amb):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                  }
+                },
+                "shots": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9][a-z0-9-]*$"
+                      },
+                      "camera": {
+                        "type": "object",
+                        "properties": {
+                          "framing": {
+                            "type": "string",
+                            "enum": [
+                              "extreme_wide",
+                              "wide",
+                              "medium",
+                              "medium_close",
+                              "close",
+                              "extreme_close",
+                              "insert",
+                              "pov",
+                              "over_shoulder"
+                            ]
+                          },
+                          "angle": {
+                            "type": "string",
+                            "enum": ["eye", "low", "high", "overhead", "dutch"]
+                          },
+                          "move": {
+                            "default": "static",
+                            "type": "string",
+                            "enum": [
+                              "static",
+                              "slow_push_in",
+                              "pull_out",
+                              "pan_left",
+                              "pan_right",
+                              "tilt_up",
+                              "tilt_down",
+                              "track",
+                              "handheld",
+                              "rack_focus",
+                              "whip_pan",
+                              "dolly_zoom"
+                            ]
+                          },
+                          "subject": {
+                            "type": "string",
+                            "pattern": "^(char|prop|mark):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                          }
+                        },
+                        "required": ["framing"],
+                        "additionalProperties": false
+                      },
+                      "beats": {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "narration": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 600
+                            },
+                            "dialogue": {
+                              "type": "object",
+                              "properties": {
+                                "who": {
+                                  "type": "string",
+                                  "pattern": "^(char):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                                },
+                                "line": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 400
+                                },
+                                "delivery": {
+                                  "default": "normal",
+                                  "type": "string",
+                                  "enum": [
+                                    "normal",
+                                    "whisper",
+                                    "shout",
+                                    "trembling",
+                                    "flat",
+                                    "sarcastic",
+                                    "crying",
+                                    "breathless"
+                                  ]
+                                }
+                              },
+                              "required": ["who", "line"],
+                              "additionalProperties": false
+                            },
+                            "action": {
+                              "type": "object",
+                              "properties": {
+                                "who": {
+                                  "type": "string",
+                                  "pattern": "^(char):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                                },
+                                "do": {
+                                  "type": "string",
+                                  "enum": [
+                                    "idle",
+                                    "walk_to",
+                                    "run_to",
+                                    "stop",
+                                    "turn",
+                                    "look_at",
+                                    "sit",
+                                    "stand",
+                                    "crouch",
+                                    "lie_down",
+                                    "sleep",
+                                    "pick_up",
+                                    "put_down",
+                                    "use",
+                                    "open",
+                                    "close",
+                                    "hold",
+                                    "give",
+                                    "fall",
+                                    "struggle",
+                                    "shiver",
+                                    "breathe_heavy",
+                                    "point",
+                                    "exit",
+                                    "enter"
+                                  ]
+                                },
+                                "target": {
+                                  "type": "string",
+                                  "pattern": "^(mark|prop|char):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                                },
+                                "gait": {
+                                  "type": "string",
+                                  "enum": ["normal", "cautious", "limping", "exhausted", "sneaking"]
+                                }
+                              },
+                              "required": ["who", "do"],
+                              "additionalProperties": false
+                            },
+                            "expression": {
+                              "type": "object",
+                              "properties": {
+                                "who": {
+                                  "type": "string",
+                                  "pattern": "^(char):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                                },
+                                "set": {
+                                  "type": "string",
+                                  "pattern": "^[a-z0-9][a-z0-9-]*$"
+                                }
+                              },
+                              "required": ["who", "set"],
+                              "additionalProperties": false
+                            },
+                            "sfx": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "pattern": "^(sfx):[a-z0-9][a-z0-9-]*(@[0-9]+)?$"
+                              }
+                            },
+                            "pause": {
+                              "type": "string",
+                              "pattern": "^([0-9]+(\\.[0-9]+)?)(s|m)$"
+                            },
+                            "hold": {
+                              "type": "string",
+                              "enum": ["short", "medium", "long"]
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      },
+                      "transition_out": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "hard_cut",
+                              "crossfade",
+                              "fade_black",
+                              "fade_white",
+                              "dip_to_black",
+                              "smash_cut",
+                              "match_cut",
+                              "wipe"
+                            ]
+                          },
+                          "duration": {
+                            "type": "string",
+                            "pattern": "^([0-9]+(\\.[0-9]+)?)(s|m)$"
+                          }
+                        },
+                        "required": ["type"],
+                        "additionalProperties": false
+                      },
+                      "shorts_candidate": {
+                        "type": "object",
+                        "properties": {
+                          "score_hint": {
+                            "type": "string",
+                            "enum": ["low", "medium", "high"]
+                          },
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": ["score_hint", "reason"],
+                        "additionalProperties": false
+                      },
+                      "cinematic": {
+                        "type": "object",
+                        "properties": {
+                          "prompt": {
+                            "type": "string",
+                            "minLength": 10
+                          },
+                          "seconds": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 10
+                          },
+                          "budget_class": {
+                            "default": "budget",
+                            "type": "string",
+                            "enum": ["budget", "mid", "premium"]
+                          }
+                        },
+                        "required": ["prompt", "seconds"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["id", "camera", "beats"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["id", "location", "time", "lighting", "present", "shots"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["id", "purpose", "scenes"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["spec", "episode", "title", "target_runtime", "aspect_profiles", "sequences"],
+  "additionalProperties": false
+}

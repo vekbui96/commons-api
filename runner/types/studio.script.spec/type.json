@@ -1,0 +1,25 @@
+{
+  "_readme": "Animation studio (vekbui96/animation-studio) writing pipeline v0, caller studio (its CLI writes queue\\studio\\). Claude only, tool-less, on the Max login: Opus on a normal plan budget, Sonnet on no-opus or a stale budget, skipped on hold. Private so an unreleased script never reaches a free-tier provider if a fallback is ever added. One daily cap (40) for the whole studio.script family. Stage 5 (and one repair round, with issues + previous): script -> StorySpec v0.1 JSON. schema.json is generated from the studio's zod schema (animation-studio: npm run studio-script:schema); the studio's semantic validator runs in the studio CLI after the job, never here.",
+  "callers": ["studio"],
+  "priority": "normal",
+  "lane": "background",
+  "models": { "normal": "@normal", "no-opus": "@fallback", "unknown": "@fallback", "hold": null },
+  "effort": "medium",
+  "maxTurns": 6,
+  "timeoutMinutes": 10,
+  "maxBudgetUsd": 1.5,
+  "dailyCap": 40,
+  "capGroup": "studio.script",
+  "tools": [],
+  "sensitivity": "private",
+  "input": [
+    { "name": "script", "maxChars": 60000, "required": true },
+    { "name": "world", "maxChars": 20000, "required": true },
+    { "name": "constraints", "maxChars": 4000, "required": true },
+    { "name": "example", "maxChars": 20000 },
+    { "name": "issues", "maxChars": 20000 },
+    { "name": "previous", "maxChars": 100000 }
+  ],
+  "requiredKeys": ["spec", "episode", "title", "sequences"],
+  "nonEmptyKeys": ["sequences"]
+}

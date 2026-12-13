@@ -40,7 +40,11 @@
   is gone. Each counts one run toward its type's daily cap.
   Every install and -BinOnly also (re)creates <Root>\policy\ (Ve's private-data switch; Install-PrivacyPolicy)
   with its protected ACL, keeping Ve's current choice.
-  -BinOnly: re-copy bin\ (scripts, config, types) and the policy folder's ACL, nothing else.
+  -BinOnly: re-copy bin\ (scripts, config, types), the policy folder's ACL and any missing caller folders
+  (queue\<caller>, out\<caller> for each caller in lib.ps1), nothing else.
+  -DryRun: validate the types, config.json and the launcher pin, and list what -BinOnly would add, change
+  or remove. Changes nothing; needs no elevation:
+    powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -DryRun
   -BinOnly -SelfTest: re-copy bin\, then the self-test on -Lane (default both); if any check fails,
   bin\ is restored from bin.prev\ (the bin\ that was there before) and the script stops with an error.
   Copy-Bin refuses a config.json whose providers block is invalid (unknown provider, bad cap, an
@@ -55,6 +59,8 @@ param(
     [switch]$SelfTest,
     [ValidateSet('interactive', 'background', 'both')][string]$Lane = 'both',
     [switch]$BinOnly,
+    # Validate and list what -BinOnly would change; changes nothing, needs no elevation.
+    [switch]$DryRun,
     [switch]$Remove,
     # Extra job-type folders (other callers' repos). Types from these may only serve the hub caller.
     [string[]]$TypeSources = @('D:\hub\ai-types'),
@@ -75,7 +81,7 @@ $BinPrev = Join-Path $Root 'bin.prev'
 . (Join-Path $Here 'lib.ps1')
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $admin) { throw 'Run this from an elevated PowerShell.' }
+if (-not $admin -and -not $DryRun) { throw 'Run this from an elevated PowerShell (or use -DryRun).' }
 
 function Get-Task { param($t) Get-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue }
 
@@ -439,8 +445,60 @@ function Invoke-SelfTests {
     if ($Lane -ne 'interactive') { Invoke-SelfTestBackground; Invoke-SelfTestCodex; Invoke-SelfTestPrivate; Invoke-SelfTestGemini; Invoke-SelfTestPrivateGemini }
 }
 
+# The runner's folders: queue\<caller> and out\<caller> for every caller in lib.ps1's $script:Callers, plus
+# the fixed ones. They inherit <Root>'s protected ACL. Every install and -BinOnly creates the missing ones, so a
+# new caller (studio, 2026-12-12) needs no full reinstall.
+function Get-RunnerFolders {
+    $d = @('queue', 'out', 'work', 'state', 'logs', 'state\ratelimit')
+    foreach ($c in $script:Callers.Values) { if ($c.Dir) { $d += "queue\$($c.Dir)"; $d += "out\$($c.Dir)" } }
+    return $d
+}
+function New-RunnerFolders {
+    foreach ($d in Get-RunnerFolders) {
+        $p = Join-Path $Root $d
+        if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null; Write-Host "created $p" }
+    }
+}
+
+# -DryRun: validate everything Copy-Bin would and list what -BinOnly would add, change or remove. Changes
+# nothing and needs no elevation.
+function Invoke-DryRun {
+    $types = Get-TypeFolders
+    $cfg = [IO.File]::ReadAllText((Join-Path $Here 'config.json')) | ConvertFrom-Json
+    $provProblems = @(Test-ProviderConfig $cfg)
+    if ($provProblems.Count) { throw ("config.json providers refused:`n  " + ($provProblems -join "`n  ")) }
+    $pin = Test-KitPin $Here
+    if ($pin) { throw "launcher pin: $pin" }
+    Write-Host "dry run: $($types.Count) job type(s) validate; config.json providers and the launcher pin are fine"
+    $tDir = Join-Path $Bin 'types'
+    $changes = 0
+    foreach ($n in (@($types.Keys) | Sort-Object)) {
+        $dst = Join-Path $tDir $n
+        if (-not (Test-Path -LiteralPath $dst)) { Write-Host "  + type $n"; $changes++; continue }
+        foreach ($f in 'type.json', 'prompt.md', 'schema.json') {
+            $b = Join-Path $dst $f
+            if (-not (Test-Path -LiteralPath $b) -or (Get-FileHash -LiteralPath (Join-Path $types[$n] $f)).Hash -ne (Get-FileHash -LiteralPath $b).Hash) {
+                Write-Host "  ~ type $n ($f)"; $changes++
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $tDir) {
+        foreach ($d in (Get-ChildItem -LiteralPath $tDir -Directory)) { if (-not $types.ContainsKey($d.Name)) { Write-Host "  - type $($d.Name)"; $changes++ } }
+    }
+    foreach ($f in 'run-job.ps1', 'lib.ps1', 'providers.ps1', 'LowRights.cs', 'kit.lock.json', 'verify-kit.ps1', 'config.json') {
+        $b = Join-Path $Bin $f
+        if (-not (Test-Path -LiteralPath $b)) { Write-Host "  + $f"; $changes++ }
+        elseif ((Get-FileHash -LiteralPath (Join-Path $Here $f)).Hash -ne (Get-FileHash -LiteralPath $b).Hash) { Write-Host "  ~ $f"; $changes++ }
+    }
+    foreach ($d in Get-RunnerFolders) { if (-not (Test-Path -LiteralPath (Join-Path $Root $d))) { Write-Host "  + folder $Root\$d"; $changes++ } }
+    Write-Host "dry run: $changes change(s); nothing was changed. Apply them with -BinOnly (elevated)."
+}
+
+if ($DryRun) { Invoke-DryRun; return }
+
 if ($BinOnly) {
     Install-PrivacyPolicy
+    New-RunnerFolders
     Copy-Bin
     if (-not $SelfTest) { return }
     try {
@@ -469,9 +527,7 @@ foreach ($p in @($Root, $Bin)) {
     $broad = (Get-Acl -LiteralPath $p).Access | Where-Object { @('BUILTIN\Users', 'NT AUTHORITY\Authenticated Users', 'Everyone') -contains "$($_.IdentityReference)" }
     if ($broad) { throw "$p is still readable by $($broad[0].IdentityReference)" }
 }
-foreach ($d in 'queue', 'out', 'work', 'state', 'logs', 'queue\hub', 'queue\selftest', 'out\hub', 'out\selftest', 'state\ratelimit') {
-    New-Item -ItemType Directory -Path (Join-Path $Root $d) -Force | Out-Null
-}
+New-RunnerFolders
 Install-PrivacyPolicy
 Copy-Bin
 Write-Host "ACL on ${Root}:"; & icacls.exe $Root

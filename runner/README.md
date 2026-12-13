@@ -18,17 +18,17 @@ Callers never see the difference: the job contract is the same. Plan:
 `D:\projects\plans\2026-12-04-multi-provider-ai\README.md`. Agentic work (the loops, the hub's Resolve
 with Claude) is not the runner's and stays on Claude Code.
 
-| File                 | What                                                                                                                                                                                                                                                                                                         |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `run-job.ps1`        | a lane task's script: drain the lane's run files, one provider run per job (claude, codex, gemini or ollama adapter), write results                                                                                                                                                                          |
-| `lib.ps1`            | pure helpers (types, validation, input framing, claude arguments, outcomes, caps), tested                                                                                                                                                                                                                    |
-| `providers.ps1`      | the provider layer: `provider:model` specs, the `providers` block, provider caps, the codex helpers and the gemini and ollama HTTP adapters, the gemini key file and run-file images, tested                                                                                                                 |
-| `gemini-key.ps1`     | Ve stores the Gemini API key (DPAPI, hidden prompt), `-Check` (real text and image jobs through the installed runner), `-Remove`; not copied to `bin\`                                                                                                                                                       |
-| `LowRights.cs`       | the loop kit's LUA reduced-token launcher, kit 1.0.0, never edited here                                                                                                                                                                                                                                      |
-| `kit.lock.json`      | pins `LowRights.cs` (and the kit's `verify-kit.ps1`) by SHA-256; resync with the kit's `sync-kit.ps1`                                                                                                                                                                                                        |
-| `config.json`        | Ve's limits: resume cap, timeout, turns, budget, effort, models; global daily ceiling; `providers`                                                                                                                                                                                                           |
-| `types\<type>\`      | job types: `type.json`, `prompt.md`, `schema.json` (`resume.analyse`, `resume.rewrite`, `gemini.task`, the 3d-studio's `studio.spec`, `studio.cad`, `studio.review`; self-tests `runner.ping`, `runner.pingcodex`, `runner.pinggemini`, `runner.geminiimage`, `runner.privatecheck`, `runner.privategemini`) |
-| `install-runner.ps1` | install / `-SelfTest` / `-BinOnly` / `-Remove` (elevated, by Ve; never by an agent)                                                                                                                                                                                                                          |
+| File                 | What                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `run-job.ps1`        | a lane task's script: drain the lane's run files, one provider run per job (claude, codex, gemini or ollama adapter), write results                                                                                                                                                                                                                    |
+| `lib.ps1`            | pure helpers (types, validation, input framing, claude arguments, outcomes, caps), tested                                                                                                                                                                                                                                                              |
+| `providers.ps1`      | the provider layer: `provider:model` specs, the `providers` block, provider caps, the codex helpers and the gemini and ollama HTTP adapters, the gemini key file and run-file images, tested                                                                                                                                                           |
+| `gemini-key.ps1`     | Ve stores the Gemini API key (DPAPI, hidden prompt), `-Check` (real text and image jobs through the installed runner), `-Remove`; not copied to `bin\`                                                                                                                                                                                                 |
+| `LowRights.cs`       | the loop kit's LUA reduced-token launcher, kit 1.0.0, never edited here                                                                                                                                                                                                                                                                                |
+| `kit.lock.json`      | pins `LowRights.cs` (and the kit's `verify-kit.ps1`) by SHA-256; resync with the kit's `sync-kit.ps1`                                                                                                                                                                                                                                                  |
+| `config.json`        | Ve's limits: resume cap, timeout, turns, budget, effort, models; global daily ceiling; `providers`                                                                                                                                                                                                                                                     |
+| `types\<type>\`      | job types: `type.json`, `prompt.md`, `schema.json` (`resume.analyse`, `resume.rewrite`, `gemini.task`, the 3d-studio's `studio.spec`, `studio.cad`, `studio.review`; the animation studio's `studio.script.*`; self-tests `runner.ping`, `runner.pingcodex`, `runner.pinggemini`, `runner.geminiimage`, `runner.privatecheck`, `runner.privategemini`) |
+| `install-runner.ps1` | install / `-SelfTest` / `-BinOnly` / `-Remove` (elevated, by Ve; never by an agent)                                                                                                                                                                                                                                                                    |
 
 ## Job types
 
@@ -37,7 +37,7 @@ only from an elevated shell, so a caller "registers" a type by shipping the file
 they reach `bin\` only through `install-runner.ps1`, which validates every type first and refuses
 the install on any problem. Nothing registers or changes a type at run time. `type.json`:
 
-- `callers` (queue folders allowed to use it: `commons`, `hub`, `selftest`), `lane`
+- `callers` (queue folders allowed to use it: `commons`, `hub`, `selftest`, `studio`), `lane`
   (`interactive` | `background`), `priority` (`high` | `normal` | `low`);
 - `models`: one entry per plan-budget verdict, `normal`, `no-opus`, `unknown` (stale or missing
   `plan-budget.json`), `hold`. An entry is a model, an ordered list of 1-4 models (the fallback list),
@@ -85,6 +85,33 @@ the v1 input header, so their runs are byte-for-byte what they were.
   `<p>_cap` for each capped provider). `state\daily.json` = `{ day, runs, groups, providers, costUsd }`,
   written under `state\daily.lock` by both lanes; `providers` counts attempts (a fallback counts on
   the provider it fell back to as well).
+
+## The animation studio (caller `studio`)
+
+`vekbui96/animation-studio`'s writing pipeline (Phase 1 task 4; `npm run studio-script -- s01e03 --premise <file>` in
+`D:\projects\animation-studio`, code in `packages/script`) is the runner's fourth caller. Its CLI runs as Ve: it writes
+v2 run files to `queue\studio\`, starts `\AI\runner-background` (Ve has run access; the interactive lane is
+commons-api's), reads `out\studio\<runId>.json` and deletes it once copied into its own provenance. No commons-api
+endpoint is involved, so the API contract does not change. One job per stage, each its own type:
+
+| Type                     | Stage                                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------- |
+| `studio.script.premise`  | Ve's brief + bible + world -> episode premise                                                |
+| `studio.script.beats`    | premise -> beat sheet                                                                        |
+| `studio.script.draft`    | premise + beats -> script; the one revise pass is the same type with `critique` + `previous` |
+| `studio.script.critique` | script -> verdict `pass` / `revise`, scores, problems with fixes                             |
+| `studio.script.spec`     | script + world + example -> StorySpec v0.1 JSON; one repair round with `issues` + `previous` |
+
+All five: claude only, tool-less, `private` (an unreleased script never reaches a free-tier provider, even if a
+fallback is added later), background lane, priority normal, one cap group `studio.script` (40 runs a day). Models
+follow the plan budget like the resume types: `@normal` (Opus) on normal, `@fallback` (Sonnet) on no-opus or a stale
+budget, `null` on hold (`budget_hold`). The schemas are generated from the studio's zod stage schemas
+(`npm run studio-script:schema` there writes these `schema.json` files; its tests fail on drift).
+
+**Trust boundary:** the runner only checks each output against its JSON schema (claude's structured output plus
+`requiredKeys` / `nonEmptyKeys`). The StorySpec's semantic validator (references, marks, presence, expressions,
+lighting, pacing) runs in the studio CLI after the job, as Ve, never in the runner: the runner stays tool-less and
+never executes caller code, and the studio decides what to do with errors (one repair job).
 
 ## Images
 
@@ -273,6 +300,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runn
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -BinOnly   # after changing types, config or scripts (here or in D:\hub\ai-types)
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -BinOnly -SelfTest  # same, then self-test both lanes; on failure bin\ goes back to bin.prev\
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -Remove    # tasks and folder gone; jobs stay queued (runner_not_installed)
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\projects\commons-api\runner\install-runner.ps1 -DryRun    # unelevated: validate, list what -BinOnly would change; changes nothing
 ```
 
 The self-test runs, per lane: **interactive** `resume.analyse` on claude; **background** `runner.ping` on

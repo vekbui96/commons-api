@@ -1,0 +1,129 @@
+{
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "maxLength": 100
+    },
+    "day": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 400
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "scenes": {
+      "maxItems": 20,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^sc-[0-9]{3}$"
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "time": {
+            "type": "string",
+            "enum": ["dawn", "day", "golden", "dusk", "night"]
+          },
+          "weather": {
+            "type": "string",
+            "enum": ["none", "snow", "rain", "fog", "dust", "ash", "blizzard", "heat-haze"]
+          },
+          "lighting": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "lines": {
+            "maxItems": 120,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["narration", "dialogue", "action", "sfx", "pause"]
+                },
+                "who": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 80
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "text": {
+                  "type": "string",
+                  "maxLength": 600
+                },
+                "delivery": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "normal",
+                        "whisper",
+                        "shout",
+                        "trembling",
+                        "flat",
+                        "sarcastic",
+                        "crying",
+                        "breathless"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": ["kind", "who", "text", "delivery"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["id", "location", "time", "weather", "lighting", "summary", "lines"],
+        "additionalProperties": false
+      }
+    },
+    "wordCount": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20000
+    },
+    "changes": {
+      "maxItems": 20,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 400
+      }
+    },
+    "notes": {
+      "maxItems": 10,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 400
+      }
+    }
+  },
+  "required": ["title", "day", "scenes", "wordCount", "changes", "notes"],
+  "additionalProperties": false
+}
