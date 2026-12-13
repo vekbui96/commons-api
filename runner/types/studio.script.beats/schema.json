@@ -1,0 +1,64 @@
+{
+  "type": "object",
+  "properties": {
+    "beats": {
+      "maxItems": 40,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^b[0-9]{1,2}$"
+          },
+          "purpose": {
+            "type": "string",
+            "enum": ["hook", "setup", "rising", "climax", "release", "cliffhanger"]
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "visual": {
+            "type": "string",
+            "maxLength": 400
+          },
+          "sound": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "emotion": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "seconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 600
+          }
+        },
+        "required": ["id", "purpose", "location", "summary", "visual", "sound", "emotion", "seconds"],
+        "additionalProperties": false
+      }
+    },
+    "totalSeconds": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 3600
+    },
+    "notes": {
+      "maxItems": 10,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 400
+      }
+    }
+  },
+  "required": ["beats", "totalSeconds", "notes"],
+  "additionalProperties": false
+}

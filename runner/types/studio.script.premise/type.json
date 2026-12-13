@@ -1,0 +1,23 @@
+{
+  "_readme": "Animation studio (vekbui96/animation-studio) writing pipeline v0, caller studio (its CLI writes queue\\studio\\). Claude only, tool-less, on the Max login: Opus on a normal plan budget, Sonnet on no-opus or a stale budget, skipped on hold. Private so an unreleased script never reaches a free-tier provider if a fallback is ever added. One daily cap (40) for the whole studio.script family. Stage 1: Ve's premise brief -> a developed episode premise.",
+  "callers": ["studio"],
+  "priority": "normal",
+  "lane": "background",
+  "models": { "normal": "@normal", "no-opus": "@fallback", "unknown": "@fallback", "hold": null },
+  "effort": "high",
+  "maxTurns": 4,
+  "timeoutMinutes": 8,
+  "maxBudgetUsd": 1.0,
+  "dailyCap": 40,
+  "capGroup": "studio.script",
+  "tools": [],
+  "sensitivity": "private",
+  "input": [
+    { "name": "brief", "maxChars": 8000, "required": true },
+    { "name": "constraints", "maxChars": 4000, "required": true },
+    { "name": "bible", "maxChars": 40000 },
+    { "name": "world", "maxChars": 20000 }
+  ],
+  "requiredKeys": ["logline", "premise", "hook", "cliffhanger"],
+  "nonEmptyKeys": ["logline", "premise"]
+}

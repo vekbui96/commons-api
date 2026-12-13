@@ -135,6 +135,11 @@ describe.skipIf(!available)("runner/lib.ps1 job types", () => {
       "runner.privategemini",
       "studio.cad",
       "studio.review",
+      "studio.script.beats",
+      "studio.script.critique",
+      "studio.script.draft",
+      "studio.script.premise",
+      "studio.script.spec",
       "studio.spec",
     ]);
     expect(out.shippedProblems).toEqual([]);
@@ -379,6 +384,26 @@ const hubJob = (root: string, runId: string, type = "hub.score", extra: Record<s
     }),
   );
 };
+// The animation studio's CLI (caller studio): a critique job with canned, tiny fields.
+const studioJob = (root: string, runId: string, type: string) => {
+  mkdirSync(path.join(root, "queue", "studio"), { recursive: true });
+  writeFileSync(
+    path.join(root, "queue", "studio", `${runId}.json`),
+    JSON.stringify({
+      version: 2,
+      runId,
+      type,
+      input: {
+        script: { title: "T", scenes: [] },
+        premise: { logline: "L" },
+        beats: { beats: [] },
+        brief: "A stairwell in the dark.",
+        world: "world: dead-grid",
+        constraints: { episode: "ep:dead-grid/s01e03", targetRuntime: "75s" },
+      },
+    }),
+  );
+};
 const resumeJob = (root: string, runId: string) =>
   writeFileSync(
     path.join(root, "queue", `${runId}.json`),
@@ -545,6 +570,62 @@ describe.skipIf(process.platform !== "win32")(
       const log = readFileSync(path.join(r.root, "logs", "runner.log"), "utf8");
       expect(log).toContain("type refused: hub.evil: tool 'Bash' can never be allowed");
       expect(readdirSync(path.join(r.root, "work"))).toEqual([]);
+    });
+
+    it("runs the studio caller's studio.script.* jobs on the background lane, results under out\\studio", () => {
+      const r = runnerRoot();
+      studioJob(r.root, "r_studiocrit01", "studio.script.critique");
+      // a studio type is the studio caller's only: from the hub queue it is refused
+      hubJob(r.root, "r_studiohub001", "studio.script.premise");
+      runLane(r, "interactive");
+      expect(existsSync(path.join(r.root, "queue", "studio", "r_studiocrit01.json"))).toBe(true);
+      runLane(r, "background");
+      const out = JSON.parse(
+        readFileSync(path.join(r.root, "out", "studio", "r_studiocrit01.json"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(out).toMatchObject({
+        version: 2,
+        type: "studio.script.critique",
+        caller: "studio",
+        lane: "background",
+        outcome: "ok",
+        started: true,
+        model: "claude-opus-5-5",
+        budget: "normal",
+      });
+      expect(Object.keys(out.output as object).sort()).toEqual([
+        "problems",
+        "scores",
+        "strengths",
+        "summary",
+        "verdict",
+      ]);
+      expect(hubResult(r.root, "r_studiohub001")).toMatchObject({ outcome: "invalid_job", started: false });
+      // The StorySpec schema (regex patterns with backslashes) survives Windows quoting into --json-schema;
+      // the fake's empty `sequences` then fails the type's nonEmptyKeys check.
+      studioJob(r.root, "r_studiospec01", "studio.script.spec");
+      runLane(r, "background");
+      expect(
+        JSON.parse(readFileSync(path.join(r.root, "out", "studio", "r_studiospec01.json"), "utf8")),
+      ).toMatchObject({ type: "studio.script.spec", outcome: "invalid_output", started: true });
+      expect(JSON.parse(readFileSync(path.join(r.root, "state", "daily.json"), "utf8"))).toMatchObject({
+        groups: { "studio.script": 2 },
+      });
+    });
+
+    it("follows the plan budget for studio types: Sonnet on no-opus, nothing on hold", () => {
+      const noOpus = runnerRoot({ verdict: "no-opus" });
+      studioJob(noOpus.root, "r_studionoop01", "studio.script.critique");
+      runLane(noOpus, "background");
+      expect(
+        JSON.parse(readFileSync(path.join(noOpus.root, "out", "studio", "r_studionoop01.json"), "utf8")),
+      ).toMatchObject({ outcome: "ok", model: "claude-sonnet-5-5", budget: "no-opus" });
+      const hold = runnerRoot({ verdict: "hold" });
+      studioJob(hold.root, "r_studiohold01", "studio.script.critique");
+      runLane(hold, "background");
+      expect(
+        JSON.parse(readFileSync(path.join(hold.root, "out", "studio", "r_studiohold01.json"), "utf8")),
+      ).toMatchObject({ outcome: "budget_hold", started: false, budget: "hold" });
     });
   },
 );

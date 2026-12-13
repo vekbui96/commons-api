@@ -31,6 +31,8 @@ $script:Callers = [ordered]@{
     commons  = @{ Dir = ''; Lane = 'interactive' }
     hub      = @{ Dir = 'hub'; Lane = 'background' }
     selftest = @{ Dir = 'selftest'; Lane = 'background' }
+    # The animation studio's CLI (vekbui96/animation-studio, studio-script), running as Ve: studio.script.* types.
+    studio   = @{ Dir = 'studio'; Lane = 'background' }
 }
 $script:Lanes = @('interactive', 'background')
 $script:PriorityRank = @{ high = 0; normal = 1; low = 2 }
