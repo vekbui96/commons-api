@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { request as httpRequest, type Server } from "node:http";
@@ -22,6 +22,12 @@ const HASH = sha256(KEY).toString("hex");
 const PUBLIC_HOST = "node.example.ts.net:8445";
 
 const open: Server[] = [];
+// The first discoverApps() imports and transforms every app's routes; under a loaded full-suite run that
+// cold start alone has passed the 5 s test timeout. Pay it once here, with room to spare (later calls hit
+// the module cache).
+beforeAll(async () => {
+  await discoverApps(SRC_APPS);
+}, 30_000);
 afterEach(() => {
   for (const s of open.splice(0)) s.close();
 });
