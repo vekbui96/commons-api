@@ -110,8 +110,9 @@ repos: change it in both, in the same piece of work.
   (constant-time, against a SHA-256 hash in `COMMONS_<APP>_OPERATOR_KEY_SHA256`), refuses any route outside
   that list (`403 operator_scope`) and every other app, rate-limits it, and logs every refusal without the key.
   It works from server-pc itself and over the tailnet; never through Funnel.
-- Today only `consulting` has one (its workflow-run routes, for the Consulting operator agent). Its full
-  rules and error codes are in `docs/consulting-contract.md` ("Operator key"). The front end never uses it.
+- Two apps have one: `consulting` (its workflow-run routes, for the Consulting operator agent; full rules and
+  error codes in `docs/consulting-contract.md`, "Operator key") and `nexus` (the `nexus-gateway`'s routes,
+  see "`nexus`" below). The front end never uses either.
 
 ## Core endpoints
 
@@ -1609,6 +1610,65 @@ answers `503 hub_not_configured`. `starting` is the first connection after a sta
 | `503`  | `hub_unreachable`    | HA did not answer (down, timeout after 10 s, network)                                                             |
 | `503`  | `hub_auth_failed`    | HA refused the token (401/403)                                                                                    |
 | `503`  | `too_many_streams`   | `GET /events` over its limit                                                                                      |
+
+### `nexus`: Project Nexus device state (operator key + owner, private site only)
+
+State for Ve's ESP32 desk companion. The device never calls this API: it talks to `nexus-gateway`
+(127.0.0.1:8794, public through the Cloudflare edge), which calls these routes with its **operator key**
+(`Authorization: Bearer <key>`, hash in `COMMONS_NEXUS_OPERATOR_KEY_SHA256`, no `Origin`, no CSRF). This
+section is the same as section 4 of `vekbui96/nexus` `docs/protocol.md`; change that first. Data lives in its
+own `nexus.db` (see `appDbs` in health). Plan: `D:\projects\plans\2026-12-16-project-nexus\README.md`.
+
+Every answer is JSON with `ok`. Times are ISO strings unless named `ts`/`at` in ms. Ids: device
+`nx-` + 10 of `a-z2-7`; client ids (turn, note, task, outbox message) `[0-9A-Za-z_-]{8,64}` (ULIDs in practice).
+
+**Gateway routes (operator key).** The owner gets `403 operator_only` on all of them except `POST /notes`,
+`POST /tasks` and `GET /health`; the key gets `403 operator_scope` anywhere else.
+
+| Method + path                                                             | Reply                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /devices/verify` `{device, nonce, ts, mac}`                         | `{ok:true, device:{id, name, character:{id, name}}}` or `{ok:false, reason}` (always `200`; `reason` is `unknown_device`, `revoked`, `stale_ts`, `bad_mac`, `replayed_nonce`, `secret_unreadable` or `not_configured`, for the gateway's log only: the device just gets `401 auth_failed`). `mac` = base64url HMAC-SHA256(secret, `nonce + "." + ts`); `\|ts - now\| <= 120 s`; a nonce verifies once. |
+| `GET /devices/:id/context`                                                | `{character:{id, name, persona, voice}, prefs:{notifyMinPriority, healthAlerts, maxSentences}, summary, recent:[{role:"user"\|"assistant", text}] (<= 12, oldest first), facts:[text] (<= 30, newest first)}`                                                                                                                                                                                          |
+| `POST /devices/:id/turns` `{turn, user, assistant, emotion?, summary?}`   | `201 {duplicate:false}` / `200 {duplicate:true}` (idempotent by `turn`). Texts <= 4000; `emotion` one of the protocol's names; `summary` (<= 4000) replaces the device's rolling summary.                                                                                                                                                                                                              |
+| `POST /devices/:id/facts` `{facts:[text]}`                                | `{added, duplicate}`; <= 20 per call, <= 300 chars each, de-duplicated case-insensitively                                                                                                                                                                                                                                                                                                              |
+| `POST /notes` `{device, id, text, tags?}`                                 | `201 {note, duplicate:false}` / `200 {note, duplicate:true}` (idempotent by `id`; the stored note wins). `text` <= 4000, <= 10 tags of <= 40 (lower-cased)                                                                                                                                                                                                                                             |
+| `POST /tasks` `{device, id, text, kind}`                                  | `201 {task, status:"queued", duplicate:false}` / `200 {task, status, duplicate:true}` (idempotent by `id`). `kind:"ask"` = one tool-less Claude answer (runner type `nexus.ask`); `kind:"request"` = `501 not_implemented` for now (nothing stored). `text` <= 2000                                                                                                                                    |
+| `GET /devices/:id/outbox?after=<cursor>`                                  | `{items:[{cursor, message}], cursor, more, health}`: undelivered server->device messages (`notify`, `task.update`, later `ui`) with `cursor > after` (default 0), <= 50 a page, oldest first. `message` is a full protocol envelope without `seq` (`{v:1, id, ts, type, …}`). `health` = the latest hub health message or `null`                                                                       |
+| `POST /devices/:id/outbox/ack` `{ids:[…]}`                                | `{acked, unknown:[ids]}` (<= 200 ids). Acked messages are not returned again                                                                                                                                                                                                                                                                                                                           |
+| `GET /devices/:id/events` (SSE)                                           | events `ready {device, pending}` on connect, then `outbox {cursor, message}` for each new message and `health <health message>` on each hub change (and once on connect when known); `: ping` every 25 s. At most 10 streams (`503 too_many_streams`). After a reconnect, page `GET …/outbox` from your last cursor                                                                                    |
+| `POST /devices/:id/logs` `{entries:[{level:"warn"\|"error", msg, ctx?}]}` | `{stored}`; <= 50 entries, `msg` <= 300 (firmware diagnostics, never user text), `ctx` an object <= 1 KB. Each entry is a commons log line; an `error` in the last hour turns app health `degraded` with an alert                                                                                                                                                                                      |
+| `GET /health`                                                             | `{ok, app:"nexus", status, alert, detail, since, checks, devices:{total, active}, outbox:{pending}, tasks:{<status>: n}, budget, hub}`; `ok` is `status == "ok"`; always `200`; `disabled` (no alert) until both keys are set up. The same signal is `appHealth.nexus` in `/api/health`                                                                                                                |
+
+For every `/devices/:id/…` route: unknown device `404 device_unknown`, revoked `403 device_revoked`.
+
+**Messages it queues.** Each task status change -> `task.update {task, status, title, detail?, result?}` for
+the device that submitted it (`waiting` with `detail` = `plan budget hold`, `daily cap reached (n)`, `AI runner
+not installed`, …); an answer -> also `notify {nid, priority:"normal", title:"Answer ready", body:<short>,
+source:"task", reaction:"happy"}`; a failure -> `notify … "Task failed" … reaction:"worried"`. Notifications
+below the `notifyMinPriority` pref are not queued (logged). A device keeps at most 500 undelivered messages
+and each expires after 7 days; drops are logged and raise a health alert. Hub awareness: the app reads
+`D:\hub\state\status.json` every 60 s and emits `health {overall:"ok"|"degraded"|"down", failing:[{id,
+severity, detail}] (<= 5), at}` when `overall` or the failing ids change (unless `healthAlerts` is off); a
+missing or stale (> 30 min) status reads as `degraded` with failing `hub:status`.
+
+**Owner routes (the Nexus page; tailnet + CSRF; a present `Origin` must be the private origin).**
+
+| Method + path                                                                                            | Reply                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /devices`                                                                                           | `{devices:[{id, name, character, createdAt, revokedAt, lastSeenAt}]}`                                                                                                                                                          |
+| `POST /devices` `{name}`                                                                                 | `201 {device, secret}`: `secret` is the 32-byte device secret, base64url, **returned only here, once**. `503 not_configured` without the device key                                                                            |
+| `POST /devices/:id/revoke`                                                                               | `{device, dropped}` (its undelivered messages are deleted)                                                                                                                                                                     |
+| `GET /character`, `PUT /character` `{id?, name?, persona?, voice?}`                                      | `{character}`; default `{id:"vela", name:"Vela", persona:<calm navigator who lights up at wins>, voice:"bf_emma"}`                                                                                                             |
+| `GET /prefs`, `PUT /prefs` `{notifyMinPriority?, healthAlerts?, maxSentences?}`                          | `{prefs}`; defaults `low`, `true`, `4` (1-8); unknown keys `400 invalid_field`                                                                                                                                                 |
+| `GET /notes?device=&limit=`, `POST /notes` `{id, text, tags?, device?}`, `DELETE /notes/:id`             | `{notes}` newest first / as above / `{}`                                                                                                                                                                                       |
+| `GET /tasks?status=&limit=`, `GET /tasks/:id`, `POST /tasks` (device optional), `POST /tasks/:id/cancel` | `{tasks}` / `{task:{id, device, kind, text, status, detail, result, answer, runId, submittedAt, createdAt, updatedAt, finishedAt}}` / as above / `{task}` (`409 task_running` once the runner claimed it, `409 task_finished`) |
+| `GET /facts?limit=`, `DELETE /facts/:id`                                                                 | `{facts:[{id, text, device, at}]}` / `{}`                                                                                                                                                                                      |
+| `GET /history?device=&limit=&before=`                                                                    | `{turns:[{turn, device, user, assistant, emotion, at}]}` newest first                                                                                                                                                          |
+| `GET /logs?device=&limit=`                                                                               | `{entries:[{device, level, msg, ctx, at}]}` newest first (kept 14 days)                                                                                                                                                        |
+| `POST /test-notification` `{device?, title?, body?, priority?}`                                          | `201 {queued:[{device, id, cursor}]}` to one device or every active one (`409 no_devices`)                                                                                                                                     |
+
+`limit` is 1-200 (facts 1-500), default 50 (facts 100). Validation errors: `400 {ok:false, error:"invalid_field",
+field}`; unknown ids `404 not_found`.
 
 ## Key-value storage
 

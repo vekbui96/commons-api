@@ -1,0 +1,22 @@
+{
+  "_readme": "Project Nexus (commons-api app nexus): an `ask` task Ve submits from the device, one short tool-less answer. Caller commons (flat queue, v2 run files), background lane so it never holds up the resume tailor. Claude only on the Max login: Sonnet (@fallback) on normal, no-opus or a stale budget (short answers do not need Opus), skipped on hold (the app also holds tasks itself on hold). Private: Ve's questions and memory facts never reach a free-tier provider. Daily cap 30 (the app has its own cap too, COMMONS_NEXUS_ASK_DAILY_CAP, default 30).",
+  "callers": ["commons"],
+  "priority": "normal",
+  "lane": "background",
+  "models": { "normal": "@fallback", "no-opus": "@fallback", "unknown": "@fallback", "hold": null },
+  "effort": "low",
+  "maxTurns": 3,
+  "timeoutMinutes": 5,
+  "maxBudgetUsd": 0.5,
+  "dailyCap": 30,
+  "capGroup": "nexus.ask",
+  "tools": [],
+  "sensitivity": "private",
+  "input": [
+    { "name": "question", "maxChars": 2000, "required": true },
+    { "name": "character", "maxChars": 2200 },
+    { "name": "facts", "maxChars": 10000 }
+  ],
+  "requiredKeys": ["answer", "short"],
+  "nonEmptyKeys": ["answer"]
+}
