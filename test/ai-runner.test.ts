@@ -125,6 +125,7 @@ describe.skipIf(!available)("runner/lib.ps1 job types", () => {
     };
     expect(out.shipped).toEqual([
       "gemini.task",
+      "nexus.ask",
       "resume.analyse",
       "resume.rewrite",
       "runner.geminiimage",

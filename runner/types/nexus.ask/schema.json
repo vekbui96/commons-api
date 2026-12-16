@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["answer", "short"],
+  "properties": {
+    "answer": { "type": "string", "maxLength": 4000 },
+    "short": { "type": "string", "maxLength": 140 }
+  }
+}

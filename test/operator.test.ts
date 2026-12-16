@@ -323,7 +323,7 @@ describe("operator keys: config", () => {
     ];
     const consulting = apps.find((a) => a.id === "consulting")!;
     expect(consulting.operatorRoutes.length).toBeGreaterThan(0);
-    expect(apps.filter((a) => a.operatorRoutes.length).map((a) => a.id)).toEqual(["consulting"]);
+    expect(apps.filter((a) => a.operatorRoutes.length).map((a) => a.id)).toEqual(["consulting", "nexus"]);
     const ok = loadOperatorKeys({ COMMONS_CONSULTING_OPERATOR_KEY_SHA256: HASH.toUpperCase() }, apps);
     expect(ok.keys.map((k) => k.app)).toEqual(["consulting"]);
     expect(ok.warnings).toEqual([]);

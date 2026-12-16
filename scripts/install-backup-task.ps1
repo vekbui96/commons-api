@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Installs (or removes) the nightly local backup of commons.db and consulting.db (the consulting
+  Installs (or removes) the nightly local backup of commons.db, consulting.db and nexus.db (the consulting
   app's own database, which is NOT in the hub's unencrypted offsite job): task \commons-api-backup,
   SYSTEM, daily 02:20 (after cardlens-backup at 02:00, before the hub's off-site job at 02:47).
   Run from an ELEVATED Windows PowerShell. Never run by an agent.
@@ -25,7 +25,7 @@
 #>
 param(
     [string]$Db = 'D:\services\commons-api\data\commons.db',
-    [string[]]$ExtraDb = @('D:\services\commons-api\data\consulting.db'),
+    [string[]]$ExtraDb = @('D:\services\commons-api\data\consulting.db', 'D:\services\commons-api\data\nexus.db'),
     [string]$Dest = 'D:\services\backups\commons-api',
     [string]$BinDir = 'D:\services\commons-api-backup',
     [int]$Keep = 30,

@@ -44,8 +44,14 @@ describe("consulting behind core security", () => {
     const { base } = await start({}, { appsDir: SRC_APPS });
     const health = (await (await fetch(`${base}/api/health`)).json()) as Record<string, unknown>;
     expect(health.ok).toBe(true);
-    expect(health.appDbs).toEqual([{ app: "consulting", file: "consulting.db", offsite: false }]);
-    expect(health.warnings).toEqual(["consulting.db has no offsite copy (local nightly backups only)"]);
+    expect(health.appDbs).toEqual([
+      { app: "consulting", file: "consulting.db", offsite: false },
+      { app: "nexus", file: "nexus.db", offsite: false },
+    ]);
+    expect(health.warnings).toEqual([
+      "consulting.db has no offsite copy (local nightly backups only)",
+      "nexus.db has no offsite copy (local nightly backups only)",
+    ]);
     expect((health.checks as Record<string, unknown>)["app-dbs"]).toEqual({ ok: true });
   });
 
