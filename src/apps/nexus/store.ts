@@ -218,7 +218,11 @@ export function createStore(db: DatabaseSync) {
     },
 
     // ------------------------------------------------------------ settings
-    character: (): Character => get("character", DEFAULT_CHARACTER),
+    character: (): Character => {
+      // Only the known fields: rows stored before 2026-12-17 still carry `voice`, which is dropped here.
+      const c = get("character", DEFAULT_CHARACTER);
+      return { id: c.id, name: c.name, persona: c.persona };
+    },
     setCharacter: (c: Character) => put("character", c),
     prefs: (): Prefs => get("prefs", DEFAULT_PREFS),
     setPrefs: (p: Prefs) => put("prefs", p),

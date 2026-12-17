@@ -26,7 +26,6 @@ export const LIMITS = {
   outboxPerDevice: 500,
   personaText: 2000,
   characterName: 40,
-  voice: 40,
   title: 80,
   body: 400,
   detail: 200,
@@ -63,7 +62,6 @@ export interface Character {
   id: string;
   name: string;
   persona: string;
-  voice: string;
 }
 export const DEFAULT_CHARACTER: Character = {
   id: "vela",
@@ -71,7 +69,6 @@ export const DEFAULT_CHARACTER: Character = {
   persona:
     "Vela is a calm navigator: steady, warm and brief. She keeps Ve oriented, answers in short clear sentences, " +
     "and lights up with real joy when Ve wins something, big or small.",
-  voice: "bf_emma",
 };
 
 export interface Prefs {
@@ -176,6 +173,7 @@ export function factKey(fact: string): string {
     .trim();
 }
 
+/** PUT /character. `voice` (the device never speaks since 2026-12-17) is ignored, like any other extra key. */
 export function parseCharacter(b: Body, current: Character): Character {
   const idv = b.id;
   if (idv !== undefined && (typeof idv !== "string" || !SLUG.test(idv))) throw new FieldError("id");
@@ -183,12 +181,6 @@ export function parseCharacter(b: Body, current: Character): Character {
     id: (idv as string | undefined) ?? current.id,
     name: text(b, "name", LIMITS.characterName) ?? current.name,
     persona: text(b, "persona", LIMITS.personaText) ?? current.persona,
-    voice: (() => {
-      const v = b.voice;
-      if (v === undefined) return current.voice;
-      if (typeof v !== "string" || !/^[A-Za-z0-9_.-]{1,40}$/.test(v)) throw new FieldError("voice");
-      return v;
-    })(),
   };
 }
 

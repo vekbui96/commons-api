@@ -192,7 +192,7 @@ describe("nexus behind core security", () => {
     const ctx0 = await t.op("GET", `/devices/${id}/context`);
     expect(ctx0.body).toMatchObject({
       ok: true,
-      character: { id: "vela", name: "Vela", voice: "bf_emma" },
+      character: { id: "vela", name: "Vela" },
       prefs: { notifyMinPriority: "low", healthAlerts: true, maxSentences: 4 },
       summary: "",
       recent: [],
@@ -341,8 +341,9 @@ describe("nexus behind core security", () => {
   it("owner settings: character, prefs and facts", async () => {
     const t = await boot();
     const c = await t.owner("PUT", "/character", { name: "Kip", voice: "af_heart" });
-    expect(c.body.character).toMatchObject({ id: "vela", name: "Kip", voice: "af_heart" });
-    expect((await t.owner("PUT", "/character", { voice: "bad voice!" })).status).toBe(400);
+    expect(c.body.character).toMatchObject({ id: "vela", name: "Kip" });
+    expect(c.body.character).not.toHaveProperty("voice");
+    expect((await t.owner("PUT", "/character", { voice: "bad voice!" })).status).toBe(200);
     const p = await t.owner("PUT", "/prefs", { maxSentences: 3, notifyMinPriority: "normal" });
     expect(p.body.prefs).toEqual({ notifyMinPriority: "normal", healthAlerts: true, maxSentences: 3 });
     expect((await t.owner("PUT", "/prefs", { other: 1 })).body).toEqual({
