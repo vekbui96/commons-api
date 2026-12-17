@@ -50,13 +50,14 @@ function setup(env: Record<string, string> = {}) {
     COMMONS_NEXUS_HUB_STATUS: status,
     ...env,
   };
+  const db = new DatabaseSync(":memory:");
   const { service, store } = createNexusRouter({
-    db: new DatabaseSync(":memory:"),
+    db,
     env: (n) => all[n] || undefined,
     log: (m) => lines.push(m),
     runner: r.runner,
   });
-  return { service, ...r, setBudget, status, lines, store };
+  return { service, ...r, setBudget, status, lines, store, db };
 }
 
 function seed(t: ReturnType<typeof setup>, taskId = "task-0001") {
@@ -205,5 +206,15 @@ describe("nexus secrets", () => {
     expect(macMatches(secret, "nonce123456789012", 1765900000, mac)).toBe(true);
     expect(macMatches(secret, "nonce123456789012", 1765900001, mac)).toBe(false);
     expect(macMatches(secret, "nonce123456789012", 1765900000, "AAAA")).toBe(false);
+  });
+});
+
+describe("nexus character", () => {
+  it("reads a character stored with the retired voice field without it", () => {
+    const t = setup();
+    t.db
+      .prepare("INSERT INTO nexus_settings (key, value) VALUES ('character', ?)")
+      .run(JSON.stringify({ id: "kip", name: "Kip", persona: "made-up persona", voice: "bf_emma" }));
+    expect(t.store.character()).toEqual({ id: "kip", name: "Kip", persona: "made-up persona" });
   });
 });
