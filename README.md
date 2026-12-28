@@ -30,7 +30,7 @@ commons-api/
 │  │  ├─ log.ts         the JSON logger and the build version
 │  │  └─ index.ts       the public interface apps import
 │  │  ├─ github.ts      shared: write one file to a GitHub repo (profiles, nfc-controls)
-│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, loops, profiles, nfc-controls, resume-tailor, feedback, 3d-studio, consulting, plans, home)
+│  └─ apps/<id>/        an app's backend: routes.ts, CLAUDE.md, tests (server-map, loops, profiles, nfc-controls, resume-tailor, feedback, 3d-studio, consulting, plans, home, nexus, todo)
 ├─ eslint/              local lint rule: the wall between apps
 ├─ runner/              generic AI runner, resume-tailor + 3d-studio + hub job types (PowerShell, tasks as Ve; runner/README.md)
 ├─ renderer/            the 3d-studio's sandboxed OpenSCAD renderer (PowerShell task as Ve; renderer/README.md)
