@@ -1670,6 +1670,102 @@ missing or stale (> 30 min) status reads as `degraded` with failing `hub:status`
 `limit` is 1-200 (facts 1-500), default 50 (facts 100). Validation errors: `400 {ok:false, error:"invalid_field",
 field}`; unknown ids `404 not_found`.
 
+### `todo`: daily to-do list (owner only, private site only)
+
+"To do": a private list of what to do on a day. All under `/api/apps/todo/`. Same rules as `feedback`:
+every answer has `Cache-Control: no-store`; identity, Origin and CSRF errors come first; writes need
+`X-Commons-Token`; **a present `Origin` must be the private origin** (loopback outside production), so the
+Pages origin gets `403 origin_not_allowed`. Success bodies are `{ "ok": true, ... }`, errors
+`{ "ok": false, "error", "field"?, "max"? }`. Data lives in commons.db (`todo_*` tables). To-do text is never logged.
+
+**Days.** A day is a calendar date `YYYY-MM-DD` (a real one, 2000-01-01 to 2100-12-31). **The server never works
+out "today"**: the client sends its own local date as `today`. Weekdays are ISO numbers, 1 = Monday to 7 = Sunday.
+Fields ending in `At` are ISO instants set by the server.
+
+**Ids.** The client makes the id of every item and repeat (`crypto.randomUUID()`; `[0-9A-Za-z_-]{8,64}`) and sends
+the **same id again when it retries** a create. A known id answers `200` with `duplicate: true` and the stored
+row, unchanged (its `deletedAt` is set if it has been deleted since); a new one answers `201`, `duplicate: false`.
+Every other write can be repeated safely too.
+
+**Endpoints**
+
+| Method + path                | Body                                        | Success                                                  |
+| ---------------------------- | ------------------------------------------- | -------------------------------------------------------- |
+| `GET /day/:day?today=<day>`  |                                             | `200` day view (below); `today` is required              |
+| `PUT /day/:day/order`        | `{ ids: [itemId] }`                         | `200 { open: [item], ignored: [itemId] }`                |
+| `POST /items`                | `{ id, text, day }`                         | `201`/`200 { item, duplicate }` (new: last in its day)   |
+| `PATCH /items/:id`           | any of `text, day, done` (+ `today`)        | `200 { item }`                                           |
+| `DELETE /items/:id`          |                                             | `200 { item }` (`deletedAt` set)                         |
+| `POST /items/:id/restore`    |                                             | `200 { item }` (`deletedAt: null`, back where it was)    |
+| `GET /repeats`               |                                             | `200 { repeats: [repeat] }` oldest first, ended included |
+| `POST /repeats`              | `{ id, text, weekdays, startDay, endDay? }` | `201`/`200 { repeat, duplicate }`                        |
+| `PATCH /repeats/:id`         | `today` and any of `text, weekdays, endDay` | `200 { repeat }`                                         |
+| `DELETE /repeats/:id`        |                                             | `200 { repeat }` (`deletedAt` set)                       |
+| `POST /repeats/:id/restore`  |                                             | `200 { repeat }`                                         |
+| `PUT /repeats/:id/days/:day` | `{ done: boolean }`                         | `200 { occurrence }`                                     |
+
+**Shapes**
+
+```jsonc
+// item
+{ "id": "…", "text": "Water the plants", "day": "2026-12-27", "done": false,
+  "doneDay": null, // the client's day it was ticked on
+  "doneAt": null, "createdAt": "…", "updatedAt": "…", "deletedAt": null }
+// repeat: text and weekdays are the current ones; endDay is the last day it can be due, or null
+{ "id": "…", "text": "Stretch", "weekdays": [1, 2, 3, 4, 5], "startDay": "2026-12-01", "endDay": null,
+  "createdAt": "…", "updatedAt": "…", "deletedAt": null }
+// occurrence: one repeat on one day
+{ "repeatId": "…", "text": "Stretch", "day": "2026-12-28", "due": true, "done": false, "doneAt": null }
+// GET /day/:day
+{ "ok": true, "day": "2026-12-27", "today": "2026-12-27",
+  "open": [item],          // not done, planned for this day, in Ve's order
+  "done": [item],          // ticked on this day, whatever day they were planned for, oldest tick first
+  "repeats": [occurrence], // due on this day, done or not, oldest repeat first
+  "leftover": [item] }     // only when day == today: not done, planned before today, oldest day first; else []
+```
+
+**Items**
+
+- `text`: 1-500 characters (JavaScript string length) after trimming; line breaks and control characters become
+  spaces.
+- Tick with `{ "done": true, "today": "<day>" }` (`today` is required and becomes `doneDay`; ticking a done item
+  again changes nothing). Untick with `{ "done": false }`: the item is open again on its planned day.
+- Move with `{ "day": "<day>" }`; it goes last in that day. A done item can't be moved (`409 item_done`); untick it
+  first or in the same call. Nothing moves by itself: leftovers keep their planned `day`.
+- Reorder with the day's open item ids in the new order. Open items left out follow, in their old order. Ids that
+  are not open items of that day (moved, ticked or deleted elsewhere) are skipped and listed in `ignored`.
+- Delete is undoable for 30 days with `restore`. After that the row is gone (`404`). A deleted item is in no view
+  and can't be patched (`404`).
+
+**Repeats**
+
+- Occurrences are worked out, never stored ahead; only ticks are stored, per repeat and day. A missed one is never
+  a leftover. `text` as for items; `weekdays` is a non-empty list of 1-7 (every day: all seven). On create,
+  `endDay` (optional, may be `null`) can't be before `startDay`. `startDay` can't be changed later.
+- **Edits apply from `today` on** (from `startDay` if that is later): earlier days keep the text and weekdays they
+  had. A ticked occurrence stays visible on its day even if the repeat is no longer due then (`due: false`).
+- **Stop a repeat** with `endDay`: `today` to keep today's as the last one, or the day before `today` to drop today's
+  too (the earliest value allowed). Past days and ticks stay. `null` removes the end. A repeat that ended earlier
+  than the day before `today` can't be edited (`409 repeat_ended`); create a new one.
+- **`DELETE` removes the repeat from every day, its past ticks included** (for one made by mistake). Undoable for
+  30 days, like items.
+- Ticking a day the repeat isn't due on is `409 not_due`; `done: false` always succeeds. Past and future days
+  can be ticked.
+
+**Errors** (besides identity, Origin and CSRF)
+
+| Status | `error`            | When                                                                                                                                |
+| ------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | `invalid_field`    | `field` names the bad or missing field, path or query value; unknown keys are refused; `body` = not an object, or nothing to change |
+| `404`  | `not_found`        | unknown, deleted (except for `DELETE` and `restore`) or purged id; unknown path                                                     |
+| `409`  | `item_done`        | moving a done item                                                                                                                  |
+| `409`  | `not_due`          | ticking a repeat on a day it isn't due                                                                                              |
+| `409`  | `repeat_ended`     | editing a repeat that ended before the day before `today`                                                                           |
+| `409`  | `too_many_items`   | `max` 200 open items in one day (create, move)                                                                                      |
+| `409`  | `too_many_open`    | `max` 2000 open items in all (create)                                                                                               |
+| `409`  | `too_many_repeats` | `max` 200 repeats, ended ones included                                                                                              |
+| `413`  | `input_too_large`  | body over 64 KB                                                                                                                     |
+
 ## Key-value storage
 
 - Each app gets a key-value store on the server, scoped to its id (JSON values).
